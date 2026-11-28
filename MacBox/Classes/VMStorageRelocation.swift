@@ -563,6 +563,426 @@ extension VMStorageRelocationPlan {
 
     // Rewrite recognised 86Box media references without
     // changing unrelated settings or configuration sections.
+    // Rewrite paths for an individual VM directory rename.
+    //
+    // Unlike a library relocation, the source and destination
+    // share the same parent directory.
+
+    static func rewriteFolderRenameReferences(
+        in configuration: String,
+        originalVM: URL,
+        source: URL,
+        destination: URL
+    ) throws -> String {
+
+        func fail(_ message: String) -> NSError {
+
+            NSError(
+                domain: "MacBox.VMFolderRename",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: message
+                ]
+            )
+        }
+
+        let originalVM = originalVM.standardizedFileURL
+
+        let source = source.standardizedFileURL
+
+        let destination = destination.standardizedFileURL
+
+        guard source.deletingLastPathComponent().path ==
+                destination.deletingLastPathComponent().path,
+
+            source.path != destination.path else {
+
+            throw fail(
+                "Invalid VM folder rename paths."
+            )
+        }
+
+        let renamingVM = originalVM.path == source.path
+
+        // Recognise the media fields supported by the
+        // existing relocation code, together with shaders.
+
+        let supportedKeys = try NSRegularExpression(
+
+            pattern: #"^(?:hdd_[0-9]+_fn|fdd_[0-9]+_fn|cdrom_[0-9]+_image_path|(?:fdd|cdrom)_[0-9]+_image_history_[0-9]+|(?:zip|mo)_[0-9]+_(?:fn|image_path|image_history_[0-9]+)|video_gl_shader|shader[0-9]+)$"#,
+
+            options: [.caseInsensitive]
+        )
+
+        // Inspect all configuration assignments so that
+        // unrecognised path-bearing settings can also be
+        // checked for unsafe dependencies.
+
+        let assignments = try NSRegularExpression(
+
+            pattern: #"(?m)^[ \t]*([^#;\[=\r\n][^=\r\n]*?)[ \t]*=[ \t]*([^\r\n]*)"#,
+
+            options: []
+        )
+
+        let original = configuration as NSString
+
+        let result = NSMutableString(
+            string: configuration
+        )
+
+        let matches = assignments.matches(
+
+            in: configuration,
+
+            range: NSRange(
+                location: 0,
+                length: original.length
+            )
+        )
+
+        for match in matches.reversed() {
+
+            let key = original.substring(
+                with: match.range(at: 1)
+            ).trimmingCharacters(
+                in: .whitespaces
+            )
+
+            let range = match.range(at: 2)
+
+            let existingValue = original.substring(
+                with: range
+            )
+
+            let trimmedValue = existingValue
+                .trimmingCharacters(
+                    in: .whitespaces
+                )
+
+            guard !trimmedValue.isEmpty else {
+                continue
+            }
+
+            let recognised =
+                supportedKeys.firstMatch(
+
+                    in: key,
+
+                    range: NSRange(
+                        location: 0,
+                        length: (key as NSString).length
+                    )
+                ) != nil
+
+            // Ordinary non-path settings must remain
+            // completely untouched.
+
+            guard recognised ||
+                    trimmedValue.contains("/") ||
+                    trimmedValue.contains("\\") ||
+                    trimmedValue.hasPrefix("~") else {
+
+                continue
+            }
+
+            var value = trimmedValue
+
+            var prefix = ""
+
+            if value.hasPrefix("wp://") {
+
+                prefix = "wp://"
+
+                value = String(value.dropFirst(5))
+            }
+
+            if value.hasPrefix("<exe_path>/") ||
+                value.hasPrefix("ioctl://") {
+
+                continue
+            }
+
+            let unsupported =
+
+                value.isEmpty ||
+
+                value.contains("://") ||
+
+                value.contains("\\") ||
+
+                value.hasPrefix("~") ||
+
+                value.hasPrefix("\"") ||
+
+                value.hasSuffix("\"") ||
+
+                value.range(
+                    of: #"^[A-Za-z]:"#,
+                    options: .regularExpression
+                ) != nil
+
+            if unsupported {
+
+                if recognised ||
+                    value.contains(source.path) ||
+                    value.contains(destination.path) ||
+                    (
+                        value.contains("..") &&
+                        value.contains(source.lastPathComponent)
+                    ) {
+
+                    throw fail(
+                        "Unsupported path reference in \(key): \(value)"
+                    )
+                }
+
+                continue
+            }
+
+            let isAbsolute = value.hasPrefix("/")
+
+            let originalTarget = URL(
+
+                fileURLWithPath: isAbsolute
+                    ? value
+                    : originalVM.path + "/" + value
+
+            ).standardizedFileURL
+
+            let resolvedTarget =
+                originalTarget.resolvingSymlinksInPath()
+
+            let referencesSource = Self.contains(
+                source,
+                originalTarget
+            )
+
+            let resolvesIntoSource = Self.contains(
+                source,
+                resolvedTarget
+            )
+
+            let referencesDestination = Self.contains(
+                destination,
+                originalTarget
+            )
+
+            let resolvesIntoDestination = Self.contains(
+                destination,
+                resolvedTarget
+            )
+
+            // A previously external reference must not
+            // accidentally attach itself to the newly
+            // renamed VM directory.
+
+            guard !referencesDestination,
+
+                !resolvesIntoDestination else {
+
+                throw fail(
+                    "An existing configuration references the proposed destination: \(key)"
+                )
+            }
+
+            // Do not rewrite paths reaching the source
+            // through a symbolic link or ambiguous spelling.
+
+            if resolvesIntoSource && !referencesSource {
+
+                throw fail(
+                    "A configuration references the VM through a symbolic link: \(key)"
+                )
+            }
+
+            // Another VM must not lose access to media
+            // belonging to the directory being renamed.
+
+            if !renamingVM {
+
+                if referencesSource ||
+                    resolvesIntoSource {
+
+                    throw fail(
+                        "Another virtual machine references the folder being renamed: \(key)"
+                    )
+                }
+
+                continue
+            }
+
+            let replacement: String
+
+            if referencesSource {
+
+                let sourceComponents =
+                    source.pathComponents
+
+                let targetComponents =
+                    originalTarget.pathComponents
+
+                guard targetComponents.count >=
+                        sourceComponents.count,
+
+                    Array(
+                        targetComponents.prefix(
+                            sourceComponents.count
+                        )
+                    ) == sourceComponents,
+
+                    originalTarget.path ==
+                        resolvedTarget.path else {
+
+                    throw fail(
+                        "Ambiguous internal path: \(value)"
+                    )
+                }
+
+                let suffix = targetComponents
+
+                    .dropFirst(
+                        sourceComponents.count
+                    )
+
+                    .joined(separator: "/")
+
+                let newTarget: URL
+
+                if suffix.isEmpty {
+
+                    newTarget = destination
+
+                } else {
+
+                    newTarget = destination
+                        .appendingPathComponent(
+                            suffix
+                        )
+                }
+
+                if isAbsolute {
+
+                    // Unknown absolute path settings must
+                    // not be silently rewritten.
+
+                    guard recognised else {
+
+                        throw fail(
+                            "Unsupported internal absolute path setting: \(key)"
+                        )
+                    }
+
+                    replacement = newTarget.path
+
+                } else {
+
+                    let projectedTarget = URL(
+
+                        fileURLWithPath:
+                            destination.path + "/" + value
+
+                    ).standardizedFileURL
+
+                    if projectedTarget.path ==
+                        newTarget.path {
+
+                        // The relative reference remains
+                        // valid without modification.
+
+                        continue
+                    }
+
+                    guard recognised else {
+
+                        throw fail(
+                            "Unsupported internal relative path setting: \(key)"
+                        )
+                    }
+
+                    replacement =
+                        suffix.isEmpty ? "." : suffix
+                }
+
+            } else if isAbsolute {
+
+                // External absolute references are
+                // independent of the folder name.
+
+                continue
+
+            } else {
+
+                let projectedTarget = URL(
+
+                    fileURLWithPath:
+                        destination.path + "/" + value
+
+                ).standardizedFileURL
+
+                if projectedTarget.path ==
+                    originalTarget.path {
+
+                    // Same-parent rename preserves this
+                    // external relative reference.
+
+                    continue
+                }
+
+                guard recognised else {
+
+                    throw fail(
+                        "Unsupported external relative path setting: \(key)"
+                    )
+                }
+
+                // Retain the original media destination
+                // if its relative spelling cannot survive
+                // the directory rename.
+
+                replacement = originalTarget.path
+            }
+
+            let finalValue = prefix + replacement
+
+            guard finalValue.utf8.count <= 500 else {
+
+                throw fail(
+                    "Renamed media path is too long for safe use: \(key)"
+                )
+            }
+
+            // Preserve surrounding whitespace and avoid
+            // modifying unrelated settings or sections.
+
+            guard let valueRange = existingValue.range(
+                of: trimmedValue,
+                options: .literal
+            ) else {
+
+                throw fail(
+                    "Cannot identify the configuration value: \(key)"
+                )
+            }
+
+            let updatedValue =
+                existingValue.replacingCharacters(
+                    in: valueRange,
+                    with: finalValue
+                )
+
+            if updatedValue != existingValue {
+
+                result.replaceCharacters(
+                    in: range,
+                    with: updatedValue
+                )
+            }
+        }
+
+        return result as String
+    }
+
     func rewriteMediaReferences(
         in configuration: String,
         originalVM: URL,
@@ -1457,6 +1877,925 @@ extension VMStorageRelocationPlan {
     }
 }
 
+// MARK: - Individual VM folder rename transactions
+
+extension VMStorageRelocationPlan {
+
+    enum FolderRenameCheckpoint {
+
+        case journalSaved
+        case directoryRenamed
+        case configurationSaved
+        case registrationSaved
+    }
+
+    private struct FolderRenameJournal: Codable {
+
+        let format: Int
+
+        let library: String
+
+        let source: String
+        let destination: String
+
+        let identity: PublicationIdentity
+
+        let originalRegistry: Data
+        let updatedRegistry: Data
+
+        let originalConfiguration: Data
+        let updatedConfiguration: Data
+    }
+
+    private static func folderRenameFailure(
+        _ message: String
+    ) -> NSError {
+
+        NSError(
+            domain: "MacBox.VMFolderRename",
+            code: 2,
+            userInfo: [
+                NSLocalizedDescriptionKey: message
+            ]
+        )
+    }
+
+    private static func encodeVMRegistry(
+        _ vms: [VM]
+    ) throws -> Data {
+
+        let encoder = JSONEncoder()
+
+        encoder.outputFormatting = [.sortedKeys]
+
+        return try encoder.encode(vms)
+    }
+
+    private static func readFolderRenameFile(
+        _ url: URL
+    ) throws -> Data {
+
+        let fm = FileManager.default
+
+        guard url.path ==
+                url.resolvingSymlinksInPath().path,
+
+              let attributes =
+                try? fm.attributesOfItem(
+                    atPath: url.path
+                ),
+
+              attributes[.type] as? FileAttributeType ==
+                .typeRegular else {
+
+            throw folderRenameFailure(
+                "Missing or unsafe configuration file: \(url.path)"
+            )
+        }
+
+        return try Data(contentsOf: url)
+    }
+
+    private static func validateFolderRenameName(
+        _ name: String
+    ) throws {
+
+        guard !name.isEmpty,
+
+              name == name.trimmingCharacters(
+                in: .whitespacesAndNewlines
+              ),
+
+              !name.hasPrefix("."),
+
+              name.utf8.count <= 255,
+
+              !name.contains("/"),
+
+              !name.contains("\\"),
+
+              !name.contains(":"),
+
+              !name.unicodeScalars.contains(where: {
+
+                  CharacterSet.controlCharacters
+                      .contains($0)
+
+              }) else {
+
+            throw folderRenameFailure(
+                "The proposed VM folder name is invalid."
+            )
+        }
+    }
+
+    private static func validateFolderRenamePaths(
+        library: URL,
+        source: URL,
+        destination: URL,
+        managementLab: Bool
+    ) throws {
+
+        try requireDirectory(library)
+
+        let permittedParent: URL
+
+        if managementLab {
+
+            permittedParent = library
+                .appendingPathComponent(
+                    "VM-Management-Lab",
+                    isDirectory: true
+                )
+
+        } else {
+
+            permittedParent = library
+        }
+
+        try requireDirectory(permittedParent)
+
+        try validateFolderRenameName(
+            destination.lastPathComponent
+        )
+
+        guard source.deletingLastPathComponent().path ==
+                permittedParent.path,
+
+              destination.deletingLastPathComponent().path ==
+                permittedParent.path,
+
+              source.path.caseInsensitiveCompare(
+                destination.path
+              ) != .orderedSame else {
+
+            throw folderRenameFailure(
+                "Only distinct VM folders within the permitted storage directory can be renamed."
+            )
+        }
+    }
+
+    private static func inspectFolderRenameTree(
+        _ root: URL
+    ) throws {
+
+        let fm = FileManager.default
+
+        try requireDirectory(root)
+
+        var enumerationError: Error?
+
+        guard let entries = fm.enumerator(
+
+            at: root,
+
+            includingPropertiesForKeys: nil,
+
+            options: [],
+
+            errorHandler: { _, error in
+
+                enumerationError = error
+
+                return false
+            }
+
+        ) else {
+
+            throw folderRenameFailure(
+                "Unable to inspect the VM directory."
+            )
+        }
+
+        for case let rawEntry as URL in entries {
+
+        let attributes =
+            try fm.attributesOfItem(
+                atPath: rawEntry.path
+            )
+
+        let type =
+            attributes[.type] as? FileAttributeType
+
+        // Standardise enumerated paths consistently with
+        // the existing storage relocation implementation.
+
+        let entry = rawEntry.standardizedFileURL
+
+        guard entry.path ==
+                entry.resolvingSymlinksInPath().path,
+
+            type == .typeDirectory ||
+                type == .typeRegular else {
+
+            throw folderRenameFailure(
+                "Unsupported file or symbolic link: \(entry.path)"
+            )
+        }
+    }
+
+        if let error = enumerationError {
+
+            throw error
+        }
+    }
+
+    private static func folderRenameCandidate(
+        vms: [VM],
+        source: URL,
+        destination: URL
+    ) throws -> [VM] {
+
+        var candidate = vms
+
+        var matchingRow: Int?
+
+        for (row, vm) in vms.enumerated() {
+
+            guard let path = vm.path,
+
+                  path.hasPrefix("/") else {
+
+                throw folderRenameFailure(
+                    "A registered VM has an invalid storage path."
+                )
+            }
+
+            let registered = URL(
+                fileURLWithPath: path,
+                isDirectory: true
+            ).standardizedFileURL
+
+            if registered.path == source.path {
+
+                guard matchingRow == nil else {
+
+                    throw folderRenameFailure(
+                        "The source VM is registered more than once."
+                    )
+                }
+
+                matchingRow = row
+
+                continue
+            }
+
+            guard !contains(source, registered),
+
+                  !contains(registered, source),
+
+                  !contains(destination, registered),
+
+                  !contains(registered, destination) else {
+
+                throw folderRenameFailure(
+                    "Another registered VM overlaps the source or destination folder."
+                )
+            }
+        }
+
+        guard let row = matchingRow else {
+
+            throw folderRenameFailure(
+                "The source virtual machine is not registered."
+            )
+        }
+
+        // Preserve every property except the VM path.
+
+        candidate[row].path = destination.path
+
+        return candidate
+    }
+
+    // Perform the transaction. If an error occurs after
+    // journal publication, the caller must invoke recovery
+    // before allowing any further VM library operations.
+
+    @discardableResult
+    static func renameVMFolder(
+        library: URL,
+        vms: [VM],
+        row: Int,
+        newName: String,
+        recordURL: URL,
+        managementLab: Bool = false,
+        checkpoint: ((FolderRenameCheckpoint) throws -> Void)? = nil
+    ) throws -> [VM] {
+
+        let fm = FileManager.default
+
+        let library = library.standardizedFileURL
+
+        try requireDirectory(
+            recordURL.deletingLastPathComponent()
+        )
+
+        guard try identityIfPresent(recordURL) == nil else {
+
+            throw folderRenameFailure(
+                "An interrupted VM folder rename requires recovery."
+            )
+        }
+
+        guard vms.indices.contains(row),
+
+              let registeredPath = vms[row].path,
+
+              registeredPath.hasPrefix("/") else {
+
+            throw folderRenameFailure(
+                "The selected VM is no longer available."
+            )
+        }
+
+        try validateFolderRenameName(newName)
+
+        let source = URL(
+            fileURLWithPath: registeredPath,
+            isDirectory: true
+        ).standardizedFileURL
+
+        let destination = source
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                newName,
+                isDirectory: true
+            )
+
+        try validateFolderRenamePaths(
+            library: library,
+            source: source,
+            destination: destination,
+            managementLab: managementLab
+        )
+
+        try inspectFolderRenameTree(source)
+
+        let sourceIdentity =
+            try publicationIdentity(source)
+
+        let existingNames = try fm.contentsOfDirectory(
+            atPath: source
+                .deletingLastPathComponent().path
+        )
+
+        guard !existingNames.contains(where: {
+
+            $0.precomposedStringWithCanonicalMapping
+                .caseInsensitiveCompare(
+                    newName.precomposedStringWithCanonicalMapping
+                ) == .orderedSame
+
+        }),
+
+        try identityIfPresent(destination) == nil else {
+
+            throw folderRenameFailure(
+                "The proposed destination already exists."
+            )
+        }
+
+        let registryURL = library.appendingPathComponent(
+            "Config"
+        )
+
+        let originalRegistry =
+            try readFolderRenameFile(registryURL)
+
+        let registeredVMs = try JSONDecoder().decode(
+            [VM].self,
+            from: originalRegistry
+        )
+
+        guard try encodeVMRegistry(registeredVMs) ==
+                encodeVMRegistry(vms) else {
+
+            throw folderRenameFailure(
+                "The saved VM registry differs from the current VM list."
+            )
+        }
+
+        let candidate = try folderRenameCandidate(
+            vms: vms,
+            source: source,
+            destination: destination
+        )
+
+        let updatedRegistry =
+            try encodeVMRegistry(candidate)
+
+        let configurationURL =
+            source.appendingPathComponent(
+                "86box.cfg"
+            )
+
+        let originalConfiguration =
+            try readFolderRenameFile(configurationURL)
+
+        guard let originalText = String(
+            data: originalConfiguration,
+            encoding: .utf8
+        ) else {
+
+            throw folderRenameFailure(
+                "The VM configuration is not valid UTF-8."
+            )
+        }
+
+        let updatedText =
+            try rewriteFolderRenameReferences(
+
+                in: originalText,
+
+                originalVM: source,
+
+                source: source,
+
+                destination: destination
+            )
+
+        let updatedConfiguration =
+            Data(updatedText.utf8)
+
+        // Check every other registered VM before
+        // changing any filesystem contents.
+
+        for (index, vm) in vms.enumerated()
+            where index != row {
+
+            guard let path = vm.path else {
+
+                throw folderRenameFailure(
+                    "Another VM has no registered storage path."
+                )
+            }
+
+            let other = URL(
+                fileURLWithPath: path,
+                isDirectory: true
+            ).standardizedFileURL
+
+            try requireDirectory(other)
+
+            let data = try readFolderRenameFile(
+                other.appendingPathComponent("86box.cfg")
+            )
+
+            guard let text = String(
+                data: data,
+                encoding: .utf8
+            ) else {
+
+                throw folderRenameFailure(
+                    "Cannot validate another VM's configuration."
+                )
+            }
+
+            _ = try rewriteFolderRenameReferences(
+
+                in: text,
+
+                originalVM: other,
+
+                source: source,
+
+                destination: destination
+            )
+        }
+
+        // Prepare the complete recovery information
+        // before performing any directory rename.
+
+        let journal = FolderRenameJournal(
+
+            format: 1,
+
+            library: library.path,
+
+            source: source.path,
+
+            destination: destination.path,
+
+            identity: sourceIdentity,
+
+            originalRegistry: originalRegistry,
+
+            updatedRegistry: updatedRegistry,
+
+            originalConfiguration: originalConfiguration,
+
+            updatedConfiguration: updatedConfiguration
+        )
+
+        let temporaryRecord = recordURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                ".MacBox-FolderRename-\(UUID().uuidString)"
+            )
+
+        try JSONEncoder().encode(journal).write(
+
+            to: temporaryRecord,
+
+            options: .withoutOverwriting
+        )
+
+        defer {
+
+            try? fm.removeItem(
+                at: temporaryRecord
+            )
+        }
+
+        try fm.setAttributes(
+
+            [.posixPermissions: 0o600],
+
+            ofItemAtPath: temporaryRecord.path
+        )
+
+        // Revalidate the original data immediately
+        // before publishing the recovery journal.
+
+        guard try publicationIdentity(source) ==
+                sourceIdentity,
+
+              try readFolderRenameFile(registryURL) ==
+                originalRegistry,
+
+              try readFolderRenameFile(configurationURL) ==
+                originalConfiguration,
+
+              try identityIfPresent(destination) == nil else {
+
+            throw folderRenameFailure(
+                "The VM or its destination changed during preparation."
+            )
+        }
+
+        try exclusiveRename(
+
+            from: temporaryRecord,
+
+            to: recordURL
+        )
+
+        try checkpoint?(.journalSaved)
+
+        // No destination overwrite is permitted,
+        // even if a collision occurs after validation.
+
+        try exclusiveRename(
+
+            from: source,
+
+            to: destination
+        )
+
+        try checkpoint?(.directoryRenamed)
+
+        guard try publicationIdentity(destination) ==
+                sourceIdentity else {
+
+            throw folderRenameFailure(
+                "The renamed VM directory could not be identified."
+            )
+        }
+
+        let renamedConfigurationURL = destination
+            .appendingPathComponent("86box.cfg")
+
+        guard try readFolderRenameFile(
+            renamedConfigurationURL
+        ) == originalConfiguration else {
+
+            throw folderRenameFailure(
+                "The VM configuration changed during renaming."
+            )
+        }
+
+        if originalConfiguration != updatedConfiguration {
+
+            try updatedConfiguration.write(
+
+                to: renamedConfigurationURL,
+
+                options: .atomic
+            )
+        }
+
+        guard try readFolderRenameFile(
+            renamedConfigurationURL
+        ) == updatedConfiguration else {
+
+            throw folderRenameFailure(
+                "The renamed VM configuration could not be verified."
+            )
+        }
+
+        try checkpoint?(.configurationSaved)
+
+        guard try readFolderRenameFile(registryURL) ==
+                originalRegistry else {
+
+            throw folderRenameFailure(
+                "The VM registry changed during renaming."
+            )
+        }
+
+        // The atomic registry replacement is the
+        // transaction's commit point.
+
+        try updatedRegistry.write(
+
+            to: registryURL,
+
+            options: .atomic
+        )
+
+        try checkpoint?(.registrationSaved)
+
+        guard try readFolderRenameFile(registryURL) ==
+                updatedRegistry else {
+
+            throw folderRenameFailure(
+                "The updated VM registration could not be verified."
+            )
+        }
+
+        try fm.removeItem(at: recordURL)
+
+        return candidate
+    }
+
+    // Detect an existing recovery journal, including
+    // dangling symbolic links and unexpected access errors.
+
+    static func hasPendingVMFolderRename(
+        recordURL: URL
+    ) throws -> Bool {
+
+        try identityIfPresent(recordURL) != nil
+    }
+
+    // Recover an interrupted transaction before
+    // loading or modifying the VM registry.
+
+    @discardableResult
+    static func recoverVMFolderRename(
+        library: URL,
+        recordURL: URL,
+        managementLab: Bool = false
+    ) throws -> Bool {
+
+        let fm = FileManager.default
+
+        guard try identityIfPresent(recordURL) != nil else {
+
+            return false
+        }
+
+        let library = library.standardizedFileURL
+
+        let journal = try JSONDecoder().decode(
+
+            FolderRenameJournal.self,
+
+            from: readFolderRenameFile(recordURL)
+        )
+
+        guard journal.format == 1,
+
+              journal.library == library.path,
+
+              journal.source.hasPrefix("/"),
+
+              journal.destination.hasPrefix("/") else {
+
+            throw folderRenameFailure(
+                "The folder rename recovery journal is inconsistent."
+            )
+        }
+
+        let source = URL(
+            fileURLWithPath: journal.source,
+            isDirectory: true
+        ).standardizedFileURL
+
+        let destination = URL(
+            fileURLWithPath: journal.destination,
+            isDirectory: true
+        ).standardizedFileURL
+
+        guard source.path == journal.source,
+
+              destination.path == journal.destination else {
+
+            throw folderRenameFailure(
+                "The recovery journal contains invalid paths."
+            )
+        }
+
+        try validateFolderRenamePaths(
+
+            library: library,
+
+            source: source,
+
+            destination: destination,
+
+            managementLab: managementLab
+        )
+
+        // Validate that the journal changes only
+        // the registered path of the intended VM.
+
+        let originalVMs = try JSONDecoder().decode(
+
+            [VM].self,
+
+            from: journal.originalRegistry
+        )
+
+        let expectedVMs = try folderRenameCandidate(
+
+            vms: originalVMs,
+
+            source: source,
+
+            destination: destination
+        )
+
+        guard try encodeVMRegistry(expectedVMs) ==
+                journal.updatedRegistry else {
+
+            throw folderRenameFailure(
+                "The recovery registry contains unexpected changes."
+            )
+        }
+
+        let registryURL = library.appendingPathComponent(
+            "Config"
+        )
+
+        let currentRegistry =
+            try readFolderRenameFile(registryURL)
+
+        let committed: Bool
+
+        if currentRegistry == journal.originalRegistry {
+
+            committed = false
+
+        } else if currentRegistry == journal.updatedRegistry {
+
+            committed = true
+
+        } else {
+
+            throw folderRenameFailure(
+                "The VM registry changed independently of the interrupted rename."
+            )
+        }
+
+        let sourceIdentity =
+            try identityIfPresent(source)
+
+        let destinationIdentity =
+            try identityIfPresent(destination)
+
+        let currentDirectory: URL
+
+        if sourceIdentity == journal.identity,
+
+           destinationIdentity == nil {
+
+            guard !committed else {
+
+                throw folderRenameFailure(
+                    "The committed VM is not at its expected destination."
+                )
+            }
+
+            currentDirectory = source
+
+        } else if sourceIdentity == nil,
+
+                  destinationIdentity == journal.identity {
+
+            currentDirectory = destination
+
+        } else {
+
+            throw folderRenameFailure(
+                "The interrupted VM directory cannot be identified safely."
+            )
+        }
+
+        try inspectFolderRenameTree(currentDirectory)
+
+        let configurationURL = currentDirectory
+            .appendingPathComponent("86box.cfg")
+
+        let currentConfiguration =
+            try readFolderRenameFile(configurationURL)
+
+        guard currentConfiguration ==
+                journal.originalConfiguration ||
+
+              currentConfiguration ==
+                journal.updatedConfiguration else {
+
+            throw folderRenameFailure(
+                "The VM configuration changed independently of the interrupted rename."
+            )
+        }
+
+        if committed {
+
+            // The registry was committed. Preserve
+            // the renamed directory.
+
+            if currentConfiguration !=
+                journal.updatedConfiguration {
+
+                try journal.updatedConfiguration.write(
+
+                    to: configurationURL,
+
+                    options: .atomic
+                )
+            }
+
+            guard try readFolderRenameFile(
+                configurationURL
+            ) == journal.updatedConfiguration else {
+
+                throw folderRenameFailure(
+                    "Committed VM configuration recovery failed."
+                )
+            }
+
+            NSLog(
+                "MacBox: Completed interrupted VM folder rename."
+            )
+
+        } else {
+
+            // The original registry remains active.
+            // Restore the original configuration and
+            // directory without overwriting anything.
+
+            if currentConfiguration !=
+                journal.originalConfiguration {
+
+                try journal.originalConfiguration.write(
+
+                    to: configurationURL,
+
+                    options: .atomic
+                )
+            }
+
+            guard try readFolderRenameFile(
+                configurationURL
+            ) == journal.originalConfiguration else {
+
+                throw folderRenameFailure(
+                    "Original VM configuration recovery failed."
+                )
+            }
+
+            if currentDirectory.path ==
+                destination.path {
+
+                try exclusiveRename(
+
+                    from: destination,
+
+                    to: source
+                )
+            }
+
+            guard try publicationIdentity(source) ==
+                    journal.identity else {
+
+                throw folderRenameFailure(
+                    "The original VM directory could not be restored."
+                )
+            }
+
+            NSLog(
+                "MacBox: Rolled back interrupted VM folder rename."
+            )
+        }
+
+        try fm.removeItem(at: recordURL)
+
+        return true
+    }
+}
 
 extension VMStorageRelocationPlan {
 

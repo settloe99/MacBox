@@ -115,9 +115,19 @@ class MainViewController: NSViewController {
         setHomeDir()
 
         guard recoverStorageAtStartup() else {
+
             NSApp.terminate(nil)
+
             return
         }
+
+        guard recoverVMFolderRenameAtStartup() else {
+
+            NSApp.terminate(nil)
+
+            return
+        }
+
         // Initialize MacBox files
         initFiles()
         // Set screensaver & screen sleep preference
@@ -1374,9 +1384,16 @@ class MainViewController: NSViewController {
 
     private func persistVMList(_ candidate: [VM]) throws {
 
-        let configFileURL = homeDirURL.appendingPathComponent(
-            "Config"
+    guard !vmFolderRecoveryRequired else {
+
+        throw vmManagementFailure(
+            "VM configuration changes are blocked until folder rename recovery is complete."
         )
+    }
+
+    let configFileURL = homeDirURL.appendingPathComponent(
+        "Config"
+    )
 
         let data = try JSONEncoder().encode(candidate)
 
@@ -4055,6 +4072,568 @@ private func restoreVMNameField() {
     }
 }
 
+// MARK: - VM folder rename management
+
+private var vmFolderRecoveryRequired = false
+
+private var usesVMFolderManagementLab: Bool {
+
+    #if MACBOX_RELEASE_TEST
+
+    return true
+
+    #else
+
+    return false
+
+    #endif
+}
+
+private func vmFolderRenameRecordURL() throws -> URL {
+
+    let support = try fileManager.url(
+
+        for: .applicationSupportDirectory,
+
+        in: .userDomainMask,
+
+        appropriateFor: nil,
+
+        create: true
+    )
+
+    // Never share transaction journals between
+    // production and Release-Test.
+
+    #if MACBOX_RELEASE_TEST
+
+    let identifier =
+        "io.github.settloe99.MacBoxReleaseTest"
+
+    #elseif DEBUG
+
+    let identifier =
+        "io.github.settloe99.MacBoxDev"
+
+    #else
+
+    let identifier =
+        "io.github.settloe99.MacBox"
+
+    #endif
+
+    let directory = support
+
+        .appendingPathComponent(
+            identifier,
+            isDirectory: true
+        )
+
+        .appendingPathComponent(
+            "VMFolderRename",
+            isDirectory: true
+        )
+
+        .standardizedFileURL
+
+    guard directory.path ==
+            directory.resolvingSymlinksInPath().path else {
+
+        throw vmManagementFailure(
+            "The VM folder rename state directory is unsafe."
+        )
+    }
+
+    try fileManager.createDirectory(
+
+        at: directory,
+
+        withIntermediateDirectories: true,
+
+        attributes: [
+            .posixPermissions: 0o700
+        ]
+    )
+
+    guard directory.path ==
+            directory.resolvingSymlinksInPath().path,
+
+          let attributes =
+            try? fileManager.attributesOfItem(
+                atPath: directory.path
+            ),
+
+          attributes[.type] as? FileAttributeType ==
+            .typeDirectory else {
+
+        throw vmManagementFailure(
+            "The VM folder rename state directory could not be validated."
+        )
+    }
+
+    return directory.appendingPathComponent(
+        "Pending.json"
+    )
+}
+
+private func recoverVMFolderRenameAtStartup() -> Bool {
+
+    #if DEBUG || MACBOX_STORAGE_UI_TEST
+
+    return true
+
+    #else
+
+    do {
+
+        let recordURL =
+            try vmFolderRenameRecordURL()
+
+        guard try VMStorageRelocationPlan
+            .hasPendingVMFolderRename(
+
+                recordURL: recordURL
+
+            ) else {
+
+            return true
+        }
+
+        // Recovery must not modify storage while
+        // another emulator or MacBox is running.
+
+        try ensureStorageRelocationIsIdle()
+
+        #if MACBOX_RELEASE_TEST
+
+        guard validateReleaseTestVMRoot() else {
+
+            throw vmManagementFailure(
+                "Release-Test folder rename recovery is outside the isolated laboratory."
+            )
+        }
+
+        #endif
+
+        try VMStorageRelocationPlan
+            .recoverVMFolderRename(
+
+                library: homeDirURL,
+
+                recordURL: recordURL,
+
+                managementLab:
+                    usesVMFolderManagementLab
+            )
+
+        NSLog(
+            "MacBox: VM folder rename startup recovery completed."
+        )
+
+        return true
+
+    } catch {
+
+        vmFolderRecoveryRequired = true
+
+        storageRecoveryRequired = true
+
+        let alert = NSAlert()
+
+        alert.alertStyle = .critical
+
+        alert.messageText =
+            "VM folder rename recovery required"
+
+        alert.informativeText =
+            error.localizedDescription +
+            "\n\nMacBox will close without opening the VM library."
+
+        alert.addButton(withTitle: "OK")
+
+        alert.runModal()
+
+        return false
+    }
+
+    #endif
+}
+
+private func ensureVMFolderRenameIsAllowed(
+    target: VMRenameTarget
+) throws {
+
+    #if DEBUG || MACBOX_STORAGE_UI_TEST
+
+    throw vmManagementFailure(
+        "VM folder renaming is unavailable in this test configuration."
+    )
+
+    #else
+
+    guard !vmFolderRecoveryRequired else {
+
+        throw vmManagementFailure(
+            "An interrupted VM folder rename requires recovery."
+        )
+    }
+
+    try ensureVMRenameIsAllowed()
+
+    try ensureStorageRelocationIsIdle()
+
+    let current = try vmRenameTarget(
+        row: target.row
+    )
+
+    guard current.path == target.path,
+
+          current.name == target.name,
+
+          target.path.hasPrefix("/") else {
+
+        throw vmManagementFailure(
+            "The virtual machine changed while the folder rename was open."
+        )
+    }
+
+    let source = URL(
+
+        fileURLWithPath: target.path,
+
+        isDirectory: true
+
+    ).standardizedFileURL
+
+    #if MACBOX_RELEASE_TEST
+
+    guard isSafeReleaseTestVMDirectory(source),
+
+          source.deletingLastPathComponent()
+            .standardizedFileURL.path ==
+            releaseTestVMManagementLab.path else {
+
+        throw vmManagementFailure(
+            "Only disposable VMs inside VM-Management-Lab can have their folders renamed in Release-Test."
+        )
+    }
+
+    #else
+
+    guard source.deletingLastPathComponent()
+            .standardizedFileURL.path ==
+            homeDirURL.standardizedFileURL.path else {
+
+        throw vmManagementFailure(
+            "Only VM folders directly inside the configured MacBox storage directory can be renamed."
+        )
+    }
+
+    #endif
+
+    #endif
+}
+
+private func renameRegisteredVMFolder(
+    target: VMRenameTarget,
+    newName: String
+) throws {
+
+    try ensureVMFolderRenameIsAllowed(
+        target: target
+    )
+
+    let source = URL(
+
+        fileURLWithPath: target.path,
+
+        isDirectory: true
+
+    ).standardizedFileURL
+
+    // An unchanged folder name requires no
+    // transaction or configuration write.
+
+    if newName == source.lastPathComponent {
+
+        return
+    }
+
+    let expectedDestination = source
+
+        .deletingLastPathComponent()
+
+        .appendingPathComponent(
+            newName,
+            isDirectory: true
+        )
+
+    let recordURL =
+        try vmFolderRenameRecordURL()
+
+    do {
+
+        let candidate =
+            try VMStorageRelocationPlan
+                .renameVMFolder(
+
+                    library: homeDirURL,
+
+                    vms: vmList,
+
+                    row: target.row,
+
+                    newName: newName,
+
+                    recordURL: recordURL,
+
+                    managementLab:
+                        usesVMFolderManagementLab
+                )
+
+        vmList = candidate
+
+    } catch {
+
+        let operationError = error
+
+        // A failed transaction may already have
+        // renamed the directory or committed the
+        // updated registry. Recover before continuing.
+
+        do {
+
+            if try VMStorageRelocationPlan
+                .hasPendingVMFolderRename(
+
+                    recordURL: recordURL
+
+                ) {
+
+                try VMStorageRelocationPlan
+                    .recoverVMFolderRename(
+
+                        library: homeDirURL,
+
+                        recordURL: recordURL,
+
+                        managementLab:
+                            usesVMFolderManagementLab
+                    )
+
+                let registryURL =
+                    homeDirURL.appendingPathComponent(
+                        "Config"
+                    )
+
+                let recoveredVMs =
+                    try JSONDecoder().decode(
+
+                        [VM].self,
+
+                        from: Data(
+                            contentsOf: registryURL
+                        )
+                    )
+
+                vmList = recoveredVMs
+
+                // The transaction may have committed
+                // successfully before a cleanup error.
+
+                if recoveredVMs.indices.contains(
+                    target.row
+                ),
+
+                recoveredVMs[target.row].path ==
+                    expectedDestination.path {
+
+                    NSLog(
+                        "MacBox: VM folder rename completed through recovery."
+                    )
+
+                    return
+                }
+            }
+
+        } catch {
+
+            vmFolderRecoveryRequired = true
+
+            storageRecoveryRequired = true
+
+            throw vmManagementFailure(
+
+                "Automatic VM folder rename recovery failed: " +
+
+                error.localizedDescription +
+
+                "\n\nMacBox must close to protect the VM library."
+            )
+        }
+
+        throw operationError
+    }
+
+    NSLog(
+
+        "MacBox: VM folder renamed from %@ to %@.",
+
+        source.path,
+
+        expectedDestination.path
+    )
+}
+
+// Tableview cell 'Rename VM Folder' action
+
+@objc private func tableViewRenameFolderAction(
+    _ sender: AnyObject
+) {
+
+    let row = vmsTableView.clickedRow
+
+    guard vmList.indices.contains(row) else {
+
+        return
+    }
+
+    do {
+
+        // Finish any active details-panel editing.
+
+        if let window = view.window {
+
+            guard window.makeFirstResponder(nil) else {
+
+                return
+            }
+        }
+
+        let target = try vmRenameTarget(
+            row: row
+        )
+
+        try ensureVMFolderRenameIsAllowed(
+            target: target
+        )
+
+        let source = URL(
+
+            fileURLWithPath: target.path,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        let alert = NSAlert()
+
+        alert.alertStyle = .informational
+
+        alert.messageText = NSLocalizedString(
+
+            "Rename VM Folder",
+
+            comment: ""
+        )
+
+        alert.informativeText = """
+
+        Enter a new folder name for \(target.name ?? "this virtual machine").
+
+        The display name will remain unchanged. Internal media and shader references will be updated automatically.
+        """
+
+        let nameField = NSTextField(
+
+            frame: NSRect(
+
+                x: 0,
+
+                y: 0,
+
+                width: 360,
+
+                height: 24
+            )
+        )
+
+        nameField.stringValue =
+            source.lastPathComponent
+
+        nameField.placeholderString =
+            NSLocalizedString(
+
+                "VM folder name",
+
+                comment: ""
+            )
+
+        alert.accessoryView = nameField
+
+        alert.addButton(
+
+            withTitle: NSLocalizedString(
+
+                "Rename",
+
+                comment: ""
+            )
+        )
+
+        alert.addButton(
+
+            withTitle: NSLocalizedString(
+
+                "Cancel",
+
+                comment: ""
+            )
+        )
+
+        alert.window.initialFirstResponder =
+            nameField
+
+        guard alert.runModal() ==
+                .alertFirstButtonReturn else {
+
+            return
+        }
+
+        try renameRegisteredVMFolder(
+
+            target: target,
+
+            newName: nameField.stringValue
+        )
+
+        vmsTableView.reloadData()
+
+        if vmList.indices.contains(row) {
+
+            reselectTableRow(row: row)
+        }
+
+    } catch {
+
+        showVMManagementError(error)
+
+        if vmFolderRecoveryRequired {
+
+            NSApp.terminate(nil)
+
+            return
+        }
+
+        vmsTableView.reloadData()
+
+        if vmList.indices.contains(row) {
+
+            reselectTableRow(row: row)
+        }
+    }
+}
+
 // Tableview cell 'Duplicate' action
     @objc private func tableViewDuplicateAction(_ sender: AnyObject) {
         if vmsTableView.clickedRow >= 0 {
@@ -4565,6 +5144,28 @@ extension MainViewController: NSMenuDelegate {
             renameItem.target = self
 
             menu.addItem(renameItem)
+
+            let renameFolderItem = NSMenuItem(
+
+                title: NSLocalizedString(
+
+                    "Rename VM Folder…",
+
+                    comment: ""
+                ),
+
+                action: #selector(
+
+                    tableViewRenameFolderAction(_:)
+
+                ),
+
+                keyEquivalent: ""
+            )
+
+            renameFolderItem.target = self
+
+            menu.addItem(renameFolderItem)
 
             menu.addItem(
                 NSMenuItem(
