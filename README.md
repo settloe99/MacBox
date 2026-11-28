@@ -50,50 +50,40 @@ MacBox was originally created by [Moonif](https://github.com/Moonif/MacBox). Thi
 
 See [LICENSE](LICENSE) for licence terms.
 
-## MacBox 0.6.5
+## MacBox 0.6.7
 
-This release continues the maintenance of MacBox, originally
-created by Moonif and now maintained by settloe99.
+### 86Box Assets Updater
 
-### Improvements
+- Added support for installing and updating 86Box Assets directly through Version Manager.
+- Automatic detection of bundled and externally installed Assets.
+- Secure transactional installation and revision tracking.
+- Consistent circular download progress indicators.
+- Automatic cleanup of completed Assets update transactions.
 
-- Universal MacBox application and external updater helper,
-  supporting Intel and Apple Silicon architectures.
-- Automatic migration from the original Moonif MacBox installation.
-- Preservation of existing virtual machines and missing legacy
-  application preferences.
-- Administrator-authorised updates for protected installations
-  at `/Applications/MacBox.app`.
-- Transactional application replacement with backup and rollback.
-- Independent signed-release authentication and SHA-256 verification.
-- Hardened ZIP archive validation.
-- Improved experimental 86Box release descriptions.
-- Correct numeric version comparisons and downgrade prevention.
-- Release notes hidden when MacBox is up to date.
-- Updated application attribution.
+### Version Manager Improvements
 
-### Compatibility and distribution
+- Added **Check for Updates…** to the MacBox application menu.
+- Unified update checks for 86Box, ROMs, Assets and MacBox.
+- Included Assets in the main application's update counter.
+- Live synchronisation between Version Manager and the main window.
+- Automatic status refresh following successful installations.
+- Prevention of overlapping update checks.
+- Deferred update checks during active installations.
 
-The minimum deployment target remains macOS 12.0.
+### Network Reliability
 
-MacBox is distributed with ad-hoc code signing and independently
-authenticated release packages. It is not Apple Developer ID
-signed or notarised.
+- Improved handling of offline connections, timeouts and HTTP errors.
+- Independent failure handling for individual update components.
+- GitHub API rate-limit detection with retry deadline information.
+- Automatic suppression of GitHub requests during active rate-limit restrictions.
+- Persistent rate-limit tracking across application restarts.
+- Conditional HTTP requests and ETag caching.
+- Improved recovery following network interruptions.
 
-macOS may require initial approval through Privacy & Security.
+### Security and Stability
 
-### Validation
-
-Production migration, application relaunch and VM preservation
-have been tested on Apple Silicon.
-
-Intel helper execution has been tested through Rosetta.
-Native Intel hardware and all supported macOS versions have
-not been independently tested.
-
-Administrator-authorised migration, replacement and rollback
-have passed isolated protected-installation tests. The complete
-elevated production UI workflow has not been independently tested.
+- Preserved existing updater authentication, archive validation and transactional installation safeguards.
+- Improved diagnostic logging throughout the update-check lifecycle.
 
 ## MacBox 0.6.6
 
@@ -162,3 +152,48 @@ reported in Moonif/MacBox#57 was not reproduced.
 
 Credit to the original community reporters and
 contributors whose work informed this release.
+
+## MacBox 0.6.5
+
+This release continues the maintenance of MacBox, originally
+created by Moonif and now maintained by settloe99.
+
+### Improvements
+
+- Universal MacBox application and external updater helper,
+  supporting Intel and Apple Silicon architectures.
+- Automatic migration from the original Moonif MacBox installation.
+- Preservation of existing virtual machines and missing legacy
+  application preferences.
+- Administrator-authorised updates for protected installations
+  at `/Applications/MacBox.app`.
+- Transactional application replacement with backup and rollback.
+- Independent signed-release authentication and SHA-256 verification.
+- Hardened ZIP archive validation.
+- Improved experimental 86Box release descriptions.
+- Correct numeric version comparisons and downgrade prevention.
+- Release notes hidden when MacBox is up to date.
+- Updated application attribution.
+
+### Compatibility and distribution
+
+The minimum deployment target remains macOS 12.0.
+
+MacBox is distributed with ad-hoc code signing and independently
+authenticated release packages. It is not Apple Developer ID
+signed or notarised.
+
+macOS may require initial approval through Privacy & Security.
+
+### Validation
+
+Production migration, application relaunch and VM preservation
+have been tested on Apple Silicon.
+
+Intel helper execution has been tested through Rosetta.
+Native Intel hardware and all supported macOS versions have
+not been independently tested.
+
+Administrator-authorised migration, replacement and rollback
+have passed isolated protected-installation tests. The complete
+elevated production UI workflow has not been independently tested.
