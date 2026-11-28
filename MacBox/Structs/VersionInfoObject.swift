@@ -50,7 +50,7 @@ struct VersionInfoObject {
         case notChecked
         case current
         case updateAvailable
-        case unavailable
+        case unavailable(UpdateCheckFailure)
         case notApplicable
     }
 
@@ -71,7 +71,15 @@ struct VersionInfoObject {
         var hasUnavailableChecks: Bool {
 
             [emulator, roms, assets, macbox].contains {
-                $0 == .unavailable || $0 == .notChecked
+
+                switch $0 {
+
+                case .unavailable, .notChecked:
+                    return true
+
+                default:
+                    return false
+                }
             }
         }
     }

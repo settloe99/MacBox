@@ -2422,37 +2422,23 @@ class MainViewController: NSViewController {
             )
         }
 
-        let (data, response) =
-            try await URLSession.shared.data(for: request)
-
-        guard let http = response as? HTTPURLResponse else {
-
-            throw NSError(
-                domain: "MacBox.UpdateCheck",
-                code: 2,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "Invalid update server response."
-                ]
-            )
-        }
-
-        guard http.statusCode == 200 else {
-
-            throw NSError(
-                domain: "MacBox.UpdateCheck",
-                code: http.statusCode,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "Update server returned HTTP \(http.statusCode)."
-                ]
-            )
-        }
-
-        return try JSONDecoder().decode(
-            type,
-            from: data
+        let data = try await UpdateCheckHTTP.data(
+            for: request
         )
+
+        do {
+
+            return try JSONDecoder().decode(
+                type,
+                from: data
+            )
+
+        } catch {
+
+            throw UpdateCheckFailure.invalidResponse(
+                error.localizedDescription
+            )
+        }
     }
 
     // Resolve Assets availability using the installed
@@ -2532,7 +2518,14 @@ class MainViewController: NSViewController {
                     info["CFBundleShortVersionString"] as? String,
                   !version.isEmpty else {
 
-                return (.unavailable, nil)
+                return (
+                    .unavailable(
+                        .other(
+                            "Unable to read the installed 86Box version."
+                        )
+                    ),
+                    nil
+                )
             }
 
             channel = .stable(version: version)
@@ -2566,12 +2559,17 @@ class MainViewController: NSViewController {
 
         } catch {
 
+            let failure = UpdateCheckFailure.classify(error)
+
             NSLog(
                 "MacBox: Assets update check failed: %@",
-                error.localizedDescription
+                failure.localizedDescription
             )
 
-            return (.unavailable, nil)
+            return (
+                .unavailable(failure),
+                nil
+            )
         }
 
         #endif
@@ -2649,7 +2647,9 @@ class MainViewController: NSViewController {
 
         } catch {
 
-            results.emulator = .unavailable
+            results.emulator = .unavailable(
+                UpdateCheckFailure.classify(error)
+            )
 
             NSLog(
                 "MacBox: Emulator update check failed: %@",
@@ -2685,7 +2685,9 @@ class MainViewController: NSViewController {
 
         } catch {
 
-            results.roms = .unavailable
+            results.roms = .unavailable(
+                UpdateCheckFailure.classify(error)
+            )
 
             NSLog(
                 "MacBox: ROM update check failed: %@",
@@ -2706,7 +2708,9 @@ class MainViewController: NSViewController {
 
         } catch {
 
-            results.macbox = .unavailable
+            results.macbox = .unavailable(
+                UpdateCheckFailure.classify(error)
+            )
 
             NSLog(
                 "MacBox: Application update check failed: %@",
@@ -2783,7 +2787,12 @@ class MainViewController: NSViewController {
 
             } else {
 
-                results.macbox = .unavailable
+                results.macbox = .unavailable(
+                    .invalidResponse(
+                        "Unable to compare the installed and published MacBox versions."
+                    )
+                )
+
                 macboxRelease = nil
             }
         }

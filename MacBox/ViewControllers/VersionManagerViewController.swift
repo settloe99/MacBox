@@ -804,6 +804,13 @@ class VersionManagerViewController: NSViewController {
                 "Not checked"
             )
 
+        case .unavailable(let failure):
+
+            renderAssetsUnavailable(
+                failure.statusText,
+                detail: failure.localizedDescription
+            )
+
         default:
 
             renderAssetsUnavailable(
@@ -969,14 +976,13 @@ class VersionManagerViewController: NSViewController {
 
             checkImage.isHidden = false
 
-        case .unavailable:
+        case .unavailable(let failure):
 
-            statusField.stringValue = NSLocalizedString(
-                "Unable to check",
-                comment: ""
-            )
+            statusField.stringValue =
+                failure.statusText
 
-            statusField.toolTip = nil
+            statusField.toolTip =
+                failure.localizedDescription
 
         case .notChecked:
 
