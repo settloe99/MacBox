@@ -53,6 +53,15 @@ class MainViewController: NSViewController {
     private var currentVMScreenShotsPath: String?
     private var currentVMConfigPath: String?
     private let nameTextFieldMaxLimit: Int = 32
+
+    private struct VMRenameTarget {
+
+        let row: Int
+        let path: String
+        let name: String?
+    }
+
+    private var vmNameEditTarget: VMRenameTarget?
     private let dragDropType = NSPasteboard.PasteboardType(rawValue: "private.table-row")
     // HTTP request default values
     private let httpHeaderAcceptValue = "application/vnd.github+json"
@@ -1363,35 +1372,33 @@ class MainViewController: NSViewController {
         }
     }
 
+    private func persistVMList(_ candidate: [VM]) throws {
+
+        let configFileURL = homeDirURL.appendingPathComponent(
+            "Config"
+        )
+
+        let data = try JSONEncoder().encode(candidate)
+
+        try data.write(
+            to: configFileURL,
+            options: .atomic
+        )
+    }
+
     // Write the MacBox config file
     private func writeConfigFile() {
-        var configStr = ""
-        let jsonEncoder = JSONEncoder()
 
-        // Encode VM list as JSON data
-        do{
-            let jsonResultData = try jsonEncoder.encode(vmList)
-            configStr = String(data: jsonResultData, encoding: .utf8) ?? ""
+        do {
+
+            try persistVMList(vmList)
+
         } catch {
-            print("Error: \(error.localizedDescription)")
-        }
 
-        // Write data to the Config file
-        if #available(macOS 13.0, *) {
-            let configFileURL = homeDirURL.appending(component: "Config")
-            do {
-                try configStr.write(to: configFileURL, atomically: true, encoding: .utf8)
-            } catch {
-                print("Error: \(error.localizedDescription)")
-            }
-        } else {
-            // Fallback on earlier versions
-            let configFileURL = homeDirURL.appendingPathComponent("Config")
-            do {
-                try configStr.write(to: configFileURL, atomically: true, encoding: .utf8)
-            } catch {
-                print("Error: \(error.localizedDescription)")
-            }
+            NSLog(
+                "MacBox: Unable to save VM configuration: %@",
+                error.localizedDescription
+            )
         }
     }
 
@@ -3002,40 +3009,69 @@ class MainViewController: NSViewController {
 
         #elseif MACBOX_RELEASE_TEST
 
-        let testRoot = fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent(
-                "MacBox-ReleaseTest",
-                isDirectory: true
-            ).standardizedFileURL
-
         let proposedDestination: URL
 
-        if let existingPath = vm.path {
-            proposedDestination = URL(
-                fileURLWithPath: existingPath,
-                isDirectory: true
-            ).standardizedFileURL
-        } else {
-            proposedDestination = testRoot
-                .appendingPathComponent(
-                    "MacBox Compatibility Test",
-                    isDirectory: true
-                )
-        }
+        do {
 
-        // Never create or import a VM outside the laboratory.
-        guard vm.name == "MacBox Compatibility Test",
-              homeDirURL.standardizedFileURL == testRoot,
-              testRoot.path ==
-                testRoot.resolvingSymlinksInPath().path,
-              proposedDestination.deletingLastPathComponent()
-                .standardizedFileURL == testRoot,
-              proposedDestination.path ==
-                proposedDestination.resolvingSymlinksInPath().path else {
+            guard validateReleaseTestVMRoot() else {
+
+                throw vmManagementFailure(
+                    "Release-Test storage is outside the isolated laboratory."
+                )
+            }
+
+            if let existingPath = vm.path {
+
+                guard existingPath.hasPrefix("/") else {
+
+                    throw vmManagementFailure(
+                        "The registered test VM path is invalid."
+                    )
+                }
+
+                let existingURL = URL(
+                    fileURLWithPath: existingPath,
+                    isDirectory: true
+                ).standardizedFileURL
+
+                guard isSafeReleaseTestVMDirectory(existingURL) else {
+
+                    throw vmManagementFailure(
+                        "The registered VM is outside the permitted test laboratory or contains unsafe files."
+                    )
+                }
+
+                proposedDestination = existingURL
+
+            } else {
+
+                guard let name = vm.name,
+
+                    !name.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    ).isEmpty else {
+
+                    throw vmManagementFailure(
+                        "A test virtual machine name is required."
+                    )
+                }
+
+                proposedDestination =
+                    try createReleaseTestVMDirectory()
+            }
+
+        } catch {
 
             NSLog(
-                "MacBoxReleaseTest: VM creation blocked outside laboratory."
+                "MacBoxReleaseTest: VM registration blocked: %@",
+                error.localizedDescription
             )
+
+            if vm.path == nil {
+
+                showVMManagementError(error)
+            }
+
             return
         }
 
@@ -3044,7 +3080,13 @@ class MainViewController: NSViewController {
         // Make sure vm has a path
         var fixedVM = vm
 
-        if vm.path == nil {
+        #if MACBOX_RELEASE_TEST && !MACBOX_STORAGE_UI_TEST && !DEBUG
+
+        fixedVM.path = proposedDestination.path
+
+        #endif
+
+        if fixedVM.path == nil {
             var defaultPath = homeDirURL
             if #available(macOS 13.0, *) {
                 defaultPath = homeDirURL.appending(component: "\(vm.name?.replacingOccurrences(of: "/", with: "") ?? "")")
@@ -3264,59 +3306,58 @@ class MainViewController: NSViewController {
 
         #elseif MACBOX_RELEASE_TEST
 
-        // Only allow the disposable compatibility test VM.
+        // Only launch virtual machines registered within
+        // the permitted Release-Test laboratory.
+
         guard let selected = currentSelectedVM,
-              vmList.indices.contains(selected) else {
-            NSLog("MacBoxReleaseTest: No valid VM selected.")
+
+            vmList.indices.contains(selected),
+
+            let registeredPath = vmList[selected].path,
+
+            registeredPath.hasPrefix("/") else {
+
+            NSLog(
+                "MacBoxReleaseTest: No valid VM selected."
+            )
+
             return
         }
-
-        let testRoot = fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent(
-                "MacBox-ReleaseTest",
-                isDirectory: true
-            ).standardizedFileURL
-
-        let expectedVM = testRoot
-            .appendingPathComponent(
-                "MacBox Compatibility Test",
-                isDirectory: true
-            ).standardizedFileURL
 
         let selectedVM = vmList[selected]
 
         let actualVM = URL(
-            fileURLWithPath: selectedVM.path ?? "",
+            fileURLWithPath: registeredPath,
             isDirectory: true
         ).standardizedFileURL
 
-        var isDirectory: ObjCBool = false
+        let configuration = actualVM.appendingPathComponent(
+            "86box.cfg"
+        )
 
-        guard selectedVM.name == "MacBox Compatibility Test",
-              homeDirURL.standardizedFileURL == testRoot,
-              testRoot.path ==
-                testRoot.resolvingSymlinksInPath().path,
-              actualVM == expectedVM,
-              actualVM.path ==
-                actualVM.resolvingSymlinksInPath().path,
-              fileManager.fileExists(
-                atPath: actualVM.path,
-                isDirectory: &isDirectory
-              ),
-              isDirectory.boolValue,
-              fileManager.fileExists(
-                atPath: actualVM
-                    .appendingPathComponent("86box.cfg").path
-              ) else {
+        guard isSafeReleaseTestVMDirectory(actualVM),
+
+            configuration.path ==
+                configuration.resolvingSymlinksInPath().path,
+
+            let configAttributes =
+                try? fileManager.attributesOfItem(
+                    atPath: configuration.path
+                ),
+
+            configAttributes[.type] as? FileAttributeType ==
+                .typeRegular else {
 
             NSLog(
-                "MacBoxReleaseTest: VM launch blocked outside laboratory."
+                "MacBoxReleaseTest: VM launch blocked outside laboratory or configuration is unsafe."
             )
+
             return
         }
 
         NSLog(
-            "MacBoxReleaseTest: Permitting isolated compatibility VM launch."
+            "MacBoxReleaseTest: Permitting isolated test VM launch: %@",
+            selectedVM.name ?? actualVM.lastPathComponent
         )
 
         #endif
@@ -3556,7 +3597,465 @@ class MainViewController: NSViewController {
         }
     }
 
-    // Tableview cell 'Duplicate' action
+// MARK: - Release-Test VM management laboratory
+
+#if MACBOX_RELEASE_TEST
+
+private var releaseTestVMRoot: URL {
+
+    fileManager.homeDirectoryForCurrentUser
+        .appendingPathComponent(
+            "MacBox-ReleaseTest",
+            isDirectory: true
+        ).standardizedFileURL
+}
+
+private var releaseTestVMManagementLab: URL {
+
+    releaseTestVMRoot.appendingPathComponent(
+        "VM-Management-Lab",
+        isDirectory: true
+    )
+}
+
+private func isSafeReleaseTestDirectory(
+    _ url: URL
+) -> Bool {
+
+    guard url.path ==
+            url.resolvingSymlinksInPath().path,
+
+          let attributes = try? fileManager.attributesOfItem(
+            atPath: url.path
+          ),
+
+          attributes[.type] as? FileAttributeType ==
+            .typeDirectory else {
+
+        return false
+    }
+
+    return true
+}
+
+private func validateReleaseTestVMRoot() -> Bool {
+
+    let root = releaseTestVMRoot
+
+    return homeDirURL.standardizedFileURL.path == root.path
+        && isSafeReleaseTestDirectory(root)
+}
+
+private func isSafeReleaseTestVMDirectory(
+    _ url: URL
+) -> Bool {
+
+    guard validateReleaseTestVMRoot(),
+
+          isSafeReleaseTestDirectory(url) else {
+
+        return false
+    }
+
+    let compatibilityVM = releaseTestVMRoot
+        .appendingPathComponent(
+            "MacBox Compatibility Test",
+            isDirectory: true
+        )
+
+    let isCompatibilityVM =
+        url.path == compatibilityVM.path
+
+    let isManagementVM =
+        url.deletingLastPathComponent()
+            .standardizedFileURL.path ==
+        releaseTestVMManagementLab.path
+
+        && isSafeReleaseTestDirectory(
+            releaseTestVMManagementLab
+        )
+
+    guard isCompatibilityVM || isManagementVM else {
+
+        return false
+    }
+
+    // Reject symbolic links and unexpected file types
+    // within the disposable test VM directory.
+
+    var enumerationFailed = false
+
+    guard let enumerator = fileManager.enumerator(
+        at: url,
+        includingPropertiesForKeys: [
+            .isDirectoryKey,
+            .isRegularFileKey,
+            .isSymbolicLinkKey
+        ],
+        options: [],
+        errorHandler: { _, _ in
+
+            enumerationFailed = true
+
+            return false
+        }
+    ) else {
+
+        return false
+    }
+
+    for case let child as URL in enumerator {
+
+        guard let values = try? child.resourceValues(
+            forKeys: [
+                .isDirectoryKey,
+                .isRegularFileKey,
+                .isSymbolicLinkKey
+            ]
+        ),
+
+        values.isSymbolicLink == false,
+
+        values.isDirectory == true ||
+            values.isRegularFile == true else {
+
+            return false
+        }
+    }
+
+    return !enumerationFailed
+}
+
+private func createReleaseTestVMDirectory() throws -> URL {
+
+    guard validateReleaseTestVMRoot() else {
+
+        throw vmManagementFailure(
+            "The Release-Test storage location is unsafe."
+        )
+    }
+
+    let lab = releaseTestVMManagementLab
+
+    if !fileManager.fileExists(atPath: lab.path) {
+
+        try fileManager.createDirectory(
+            at: lab,
+            withIntermediateDirectories: false
+        )
+    }
+
+    guard isSafeReleaseTestDirectory(lab) else {
+
+        throw vmManagementFailure(
+            "The VM management laboratory is unsafe."
+        )
+    }
+
+    // Use a unique directory name rather than deriving
+    // a filesystem path from the VM's display name.
+
+    let destination = lab.appendingPathComponent(
+        "VM-" + UUID().uuidString,
+        isDirectory: true
+    )
+
+    try fileManager.createDirectory(
+        at: destination,
+        withIntermediateDirectories: false
+    )
+
+    guard isSafeReleaseTestVMDirectory(destination) else {
+
+        throw vmManagementFailure(
+            "The new test VM directory could not be validated."
+        )
+    }
+
+    return destination
+}
+
+#endif
+
+// MARK: - VM display name management
+
+private func vmManagementFailure(
+    _ message: String
+) -> NSError {
+
+    NSError(
+        domain: "MacBox.VMManagement",
+        code: 1,
+        userInfo: [
+            NSLocalizedDescriptionKey: message
+        ]
+    )
+}
+
+private func showVMManagementError(
+    _ error: Error
+) {
+
+    let alert = NSAlert()
+
+    alert.alertStyle = .warning
+
+    alert.messageText = NSLocalizedString(
+        "Unable to complete VM operation",
+        comment: ""
+    )
+
+    alert.informativeText = error.localizedDescription
+
+    alert.addButton(
+        withTitle: NSLocalizedString(
+            "OK",
+            comment: ""
+        )
+    )
+
+    alert.runModal()
+}
+
+private func vmRenameTarget(
+    row: Int
+) throws -> VMRenameTarget {
+
+    guard vmList.indices.contains(row),
+
+          let path = vmList[row].path,
+
+          !path.isEmpty else {
+
+        throw vmManagementFailure(
+            "The virtual machine is no longer available."
+        )
+    }
+
+    guard vmList.filter({
+        $0.path == path
+    }).count == 1 else {
+
+        throw vmManagementFailure(
+            "The virtual machine does not have a unique registered path."
+        )
+    }
+
+    return VMRenameTarget(
+        row: row,
+        path: path,
+        name: vmList[row].name
+    )
+}
+
+private func ensureVMRenameIsAllowed() throws {
+
+    guard !storageRelocationInProgress,
+
+          !storageRecoveryRequired else {
+
+        throw vmManagementFailure(
+            "Complete the current storage operation before renaming a virtual machine."
+        )
+    }
+
+    guard currentRunningVM.isEmpty else {
+
+        throw vmManagementFailure(
+            "Close all running virtual machines before renaming."
+        )
+    }
+}
+
+private func renameVM(
+    target: VMRenameTarget,
+    proposedName: String
+) throws {
+
+    let currentTarget = try vmRenameTarget(
+        row: target.row
+    )
+
+    guard currentTarget.path == target.path,
+
+          currentTarget.name == target.name else {
+
+        throw vmManagementFailure(
+            "The virtual machine changed while the rename operation was open. Please try again."
+        )
+    }
+
+    // An unchanged name requires no configuration write.
+
+    if proposedName == (target.name ?? "86Box - MacBoxVM") {
+        return
+    }
+
+    try ensureVMRenameIsAllowed()
+
+    let newName = proposedName.trimmingCharacters(
+        in: .whitespacesAndNewlines
+    )
+
+    guard !newName.isEmpty else {
+
+        throw vmManagementFailure(
+            "The virtual machine name cannot be empty."
+        )
+    }
+
+    guard newName.count <= nameTextFieldMaxLimit else {
+
+        throw vmManagementFailure(
+            "The virtual machine name cannot exceed \(nameTextFieldMaxLimit) characters."
+        )
+    }
+
+    guard !newName.unicodeScalars.contains(where: {
+        CharacterSet.controlCharacters.contains($0)
+    }) else {
+
+        throw vmManagementFailure(
+            "The virtual machine name cannot contain control characters."
+        )
+    }
+
+    if newName == target.name {
+        return
+    }
+
+    // Preserve every VM property except its display name.
+
+    var candidate = vmList
+
+    candidate[target.row].name = newName
+
+    // Persist first. Do not modify the live VM list
+    // unless the configuration write succeeds.
+
+    try persistVMList(candidate)
+
+    vmList = candidate
+
+    NSLog(
+        "MacBox: Virtual machine display name changed from %@ to %@.",
+        target.name ?? "",
+        newName
+    )
+}
+
+private func restoreVMNameField() {
+
+    guard let row = currentSelectedVM,
+
+          vmList.indices.contains(row) else {
+
+        vmNameTextField.stringValue = ""
+
+        return
+    }
+
+    vmNameTextField.stringValue =
+        vmList[row].name ?? "86Box - MacBoxVM"
+}
+
+// Tableview cell 'Rename' action
+
+@objc private func tableViewRenameAction(
+    _ sender: AnyObject
+) {
+
+    let row = vmsTableView.clickedRow
+
+    guard vmList.indices.contains(row) else {
+        return
+    }
+
+    do {
+
+        try ensureVMRenameIsAllowed()
+
+        // Finish any existing field editing before
+        // capturing the VM's current registration.
+
+        if let window = view.window {
+
+            guard window.makeFirstResponder(nil) else {
+                return
+            }
+        }
+
+        let target = try vmRenameTarget(row: row)
+
+        let alert = NSAlert()
+
+        alert.alertStyle = .informational
+
+        alert.messageText = NSLocalizedString(
+            "Rename Virtual Machine",
+            comment: ""
+        )
+
+        alert.informativeText = NSLocalizedString(
+            "Enter a new display name. The virtual machine's files and storage location will remain unchanged.",
+            comment: ""
+        )
+
+        let nameField = NSTextField(
+            frame: NSRect(
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 24
+            )
+        )
+
+        nameField.stringValue =
+            target.name ?? "86Box - MacBoxVM"
+
+        nameField.placeholderString = NSLocalizedString(
+            "Virtual machine name",
+            comment: ""
+        )
+
+        alert.accessoryView = nameField
+
+        alert.addButton(
+            withTitle: NSLocalizedString(
+                "Rename",
+                comment: ""
+            )
+        )
+
+        alert.addButton(
+            withTitle: NSLocalizedString(
+                "Cancel",
+                comment: ""
+            )
+        )
+
+        alert.window.initialFirstResponder = nameField
+
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return
+        }
+
+        try renameVM(
+            target: target,
+            proposedName: nameField.stringValue
+        )
+
+        vmsTableView.reloadData()
+
+        reselectTableRow(row: target.row)
+
+    } catch {
+
+        showVMManagementError(error)
+    }
+}
+
+// Tableview cell 'Duplicate' action
     @objc private func tableViewDuplicateAction(_ sender: AnyObject) {
         if vmsTableView.clickedRow >= 0 {
             copyVM(row: vmsTableView.clickedRow)
@@ -3933,30 +4432,76 @@ extension MainViewController: NSTableViewDelegate, NSTableViewDataSource {
 // TextField Delegate
 // ------------------------------------
 extension MainViewController: NSTextFieldDelegate {
-    func controlTextDidChange(_ obj: Notification) {
-        if let textField = obj.object as? NSTextField {
-            // Limit name text field max number of characters
-            if textField.stringValue.count > nameTextFieldMaxLimit && textField.identifier == NSUserInterfaceItemIdentifier(rawValue: "vmNameID") {
-                textField.stringValue = String(textField.stringValue.dropLast())
-            }
+
+    func controlTextDidBeginEditing(
+        _ notification: Notification
+    ) {
+
+        guard let textField =
+                notification.object as? NSTextField,
+
+              textField === vmNameTextField else {
+            return
         }
+
+        vmNameEditTarget = nil
+
+        guard let row = currentSelectedVM else {
+            return
+        }
+
+        vmNameEditTarget = try? vmRenameTarget(
+            row: row
+        )
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) {
-        if let textField = obj.object as? NSTextField {
-            if textField.identifier == NSUserInterfaceItemIdentifier(rawValue: "vmNameID") {
-                if currentSelectedVM != nil {
-                    // Update VM name
-                    vmList[currentSelectedVM!].name = textField.stringValue
-                    writeConfigFile()
-                    // Save current selected row
-                    let lastSelectedRow = currentSelectedVM
-                    // Reload table data
-                    vmsTableView.reloadData()
-                    // Re-select previously selected row
-                    reselectTableRow(row: lastSelectedRow)
-                }
-            }
+    func controlTextDidEndEditing(
+        _ notification: Notification
+    ) {
+
+        guard let textField =
+                notification.object as? NSTextField,
+
+              textField === vmNameTextField else {
+            return
+        }
+
+        let target = vmNameEditTarget
+
+        vmNameEditTarget = nil
+
+        guard let target = target,
+
+              currentSelectedVM == target.row else {
+
+            // Do not apply an edit to another VM if
+            // the selected row changed during editing.
+
+            restoreVMNameField()
+
+            return
+        }
+
+        let proposedName = textField.stringValue
+
+        do {
+
+            try renameVM(
+                target: target,
+                proposedName: proposedName
+            )
+
+            restoreVMNameField()
+
+            vmsTableView.reloadData()
+
+            reselectTableRow(row: target.row)
+
+        } catch {
+
+            restoreVMNameField()
+
+            showVMManagementError(error)
         }
     }
 }
@@ -3982,18 +4527,74 @@ extension MainViewController: NSTextViewDelegate {
 // Table Menu Delegate
 // ------------------------------------
 extension MainViewController: NSMenuDelegate {
+
     func menuNeedsUpdate(_ menu: NSMenu) {
+
         menu.removeAllItems()
 
-        if vmsTableView.clickedRow >= 0 {
-            // Right-Clicked on a VM cell
-            menu.addItem(NSMenuItem(title: NSLocalizedString("Show in Finder", comment: ""), action: #selector(tableViewFindInFinderAction(_:)), keyEquivalent: ""))
+        if vmList.indices.contains(vmsTableView.clickedRow) {
+
+            // Right-clicked on a VM cell.
+
+            menu.addItem(
+                NSMenuItem(
+                    title: NSLocalizedString(
+                        "Show in Finder",
+                        comment: ""
+                    ),
+                    action: #selector(
+                        tableViewFindInFinderAction(_:)
+                    ),
+                    keyEquivalent: ""
+                )
+            )
+
             menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: NSLocalizedString("Duplicate", comment: ""), action: #selector(tableViewDuplicateAction(_:)), keyEquivalent: ""))
-        }
-        else {
-            // Right-Clicked on an empty cell
-            menu.addItem(NSMenuItem(title: NSLocalizedString("Add a Virtual Machine", comment: ""), action: #selector(addVMButtonAction(_:)), keyEquivalent: ""))
+
+            let renameItem = NSMenuItem(
+                title: NSLocalizedString(
+                    "Rename…",
+                    comment: ""
+                ),
+                action: #selector(
+                    tableViewRenameAction(_:)
+                ),
+                keyEquivalent: ""
+            )
+
+            renameItem.target = self
+
+            menu.addItem(renameItem)
+
+            menu.addItem(
+                NSMenuItem(
+                    title: NSLocalizedString(
+                        "Duplicate",
+                        comment: ""
+                    ),
+                    action: #selector(
+                        tableViewDuplicateAction(_:)
+                    ),
+                    keyEquivalent: ""
+                )
+            )
+
+        } else {
+
+            // Right-clicked on an empty cell.
+
+            menu.addItem(
+                NSMenuItem(
+                    title: NSLocalizedString(
+                        "Add a Virtual Machine",
+                        comment: ""
+                    ),
+                    action: #selector(
+                        addVMButtonAction(_:)
+                    ),
+                    keyEquivalent: ""
+                )
+            )
         }
     }
 }

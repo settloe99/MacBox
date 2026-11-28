@@ -160,7 +160,9 @@ class AddVMViewController: NSViewController {
     @IBAction func addVMButtonAction(_ sender: NSButton) {
         #if MACBOX_RELEASE_TEST
 
-        // Permit only the named compatibility test VM.
+        // VM names are no longer restricted, but storage
+        // must remain within the isolated Release-Test root.
+
         let expectedRoot = FileManager.default
             .homeDirectoryForCurrentUser
             .appendingPathComponent(
@@ -168,24 +170,28 @@ class AddVMViewController: NSViewController {
                 isDirectory: true
             ).standardizedFileURL
 
-        guard vmNameTextField.stringValue ==
-                "MacBox Compatibility Test",
-              MainViewController.instance.homeDirURL
-                .standardizedFileURL == expectedRoot,
-              expectedRoot.path ==
+        guard MainViewController.instance.homeDirURL
+                .standardizedFileURL.path == expectedRoot.path,
+            expectedRoot.path ==
                 expectedRoot.resolvingSymlinksInPath().path else {
 
             let alert = NSAlert()
+
             alert.alertStyle = .warning
+
             alert.messageText = "Release-Test VM restriction"
+
             alert.informativeText = """
-            Only the MacBox Compatibility Test VM can be
-            created in the isolated Release-Test directory.
+            Test virtual machines can only be created
+            within the isolated Release-Test directory.
 
             No virtual machine has been modified.
             """
+
             alert.addButton(withTitle: "OK")
+
             alert.runModal()
+
             return
         }
 
