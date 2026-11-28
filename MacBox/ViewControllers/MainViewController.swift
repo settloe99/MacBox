@@ -63,7 +63,29 @@ class MainViewController: NSViewController {
     private var emulatorOnlineVer: String = "0"
     // Version info
     var versionInfoObject = VersionInfoObject()
-    private var numberOfUpdates: Int = 0
+    private var numberOfUpdates: Int {
+        versionInfoObject.updateResults.numberOfUpdates
+    }
+
+    private(set) var isUpdateCheckRunning = false
+
+    private var isUpdateCheckQueued = false
+
+    private let registeredVersionManagers =
+        NSHashTable<VersionManagerViewController>.weakObjects()
+
+    func registerVersionManager(
+        _ controller: VersionManagerViewController
+    ) {
+        registeredVersionManagers.add(controller)
+    }
+
+    private var hasActiveComponentInstallation: Bool {
+
+        registeredVersionManagers.allObjects.contains {
+            $0.hasActiveComponentInstallation
+        }
+    }
 
     // View did load
     override func viewDidLoad() {
@@ -2165,6 +2187,10 @@ class MainViewController: NSViewController {
         return
         #endif
 
+        // Rebuild the discovery results rather than
+        // accumulating previously discovered locations.
+        versionInfoObject.romsUrls.removeAll()
+
         // Check location related to VMs
         for vm in vmList {
             if let vmPath = vm.path {
@@ -2245,305 +2271,653 @@ class MainViewController: NSViewController {
     }
 
     // Fetch the latest 86Box build version, ROMs and MacBox version
+    // MARK: - Shared update-check coordinator
+
+    // Entry point for a user-initiated update check.
+    @MainActor
+    func checkForUpdatesManually() {
+
+        fetchLatestOnlineBuildNumbers()
+    }
+
+    @MainActor
+    func refreshUpdatesAfterInstallation() {
+
+        fetchLatestOnlineBuildNumbers()
+    }
+
     private func fetchLatestOnlineBuildNumbers() {
-        numberOfUpdates = 0
 
-        // Check for internet connection
-        let monitor = NWPathMonitor()
-        let queue = DispatchQueue(label: "InternetConnectionMonitor")
+        Task { @MainActor in
 
-        monitor.pathUpdateHandler = { pathUpdateHandler in
-            if pathUpdateHandler.status == .satisfied {
-                // Cancel the NWPathMonitor as it's not needed any longer
-                monitor.cancel()
+            guard !self.isUpdateCheckRunning,
+                  !self.isUpdateCheckQueued else {
 
-                // We're online, fetch 86Box build version from update channel
-                if self.versionInfoObject.emulatorUpdateChannel == "stable" {
-                    // Stable: from GitHub
-                    self.fetchEmulatorUpdateInfoFromGitHub()
-                }
-                else {
-                    // Experimental: from Jenkins
-                    self.fetchEmulatorUpdateInfoFromJenkins()
-                }
+                NSLog(
+                    "MacBox: Duplicate update check suppressed."
+                )
+
+                return
             }
-            else {
-                // We're offline, set status label to local version
-                self.emulatorOnlineVer = "0"
-                self.updateVersionStatus()
+
+            self.isUpdateCheckQueued = true
+
+            if self.hasActiveComponentInstallation {
+
+                NSLog(
+                    "MacBox: Update check deferred until installation completes."
+                )
             }
-        }
 
-        monitor.start(queue: queue)
-    }
-
-    // Fetch 86Box update info from Jenkins
-    private func fetchEmulatorUpdateInfoFromJenkins() {
-        if let url = URL(string: "https://ci.86box.net/job/86Box/lastStableBuild/api/json") {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-
-            let task = URLSession.shared.dataTask(with: url) {(data, response, error) in
-                guard let data = data else { return }
+            // Preserve the release metadata used by any
+            // installation currently in progress.
+            while self.hasActiveComponentInstallation {
 
                 do {
-                    // Try getting the 86Box update info from Jenkins
-                    let jenkinsJsonResponse = try JSONDecoder().decode(JenkinsResponseObject.self, from: data)
-                    self.versionInfoObject.emulatorUpdateObject = jenkinsJsonResponse.toGithubResponseObject()
 
-                    // Set status label
-                    if let jenkinsBuildVer = jenkinsJsonResponse.number {
-                        self.emulatorOnlineVer = String(jenkinsBuildVer)
-                        // Compare Jenkins version with local version
-                        if self.emulatorOnlineVer != self.emulatorBuildVer {
-                            self.numberOfUpdates += 1
-                        }
-                    }
-                    else {
-                        self.emulatorOnlineVer = "0"
-                    }
+                    try await Task.sleep(
+                        nanoseconds: 250_000_000
+                    )
 
-                    // Check for latest 86Box ROMs
-                    self.fetchEmulatorRomsUpdateInfo()
                 } catch {
-                    // Jenkins Connection error
-                    print("Error: \(error.localizedDescription)")
-                    // Set version to local
-                    self.emulatorOnlineVer = self.emulatorBuildVer
-                    // Check for latest 86Box ROMs
-                    self.fetchEmulatorRomsUpdateInfo()
+
+                    self.isUpdateCheckQueued = false
+                    return
                 }
             }
-            task.resume()
-        }
-    }
 
-    // Fetch 86Box update info from GitHub
-    private func fetchEmulatorUpdateInfoFromGitHub() {
-        if let url = URL(string: "https://api.github.com/repos/86Box/86Box/releases/latest") {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.setValue(httpHeaderAcceptValue, forHTTPHeaderField: "Accept")
-            request.setValue(httpHeaderContentTypeValue, forHTTPHeaderField: "Content-Type")
+            self.isUpdateCheckQueued = false
+            self.isUpdateCheckRunning = true
 
-            let task = URLSession.shared.dataTask(with: request) {(data, response, error) in
-                guard let data = data else { return }
+            NSLog("MacBox: Shared update check started.")
 
-                do {
-                    // Try getting the MacBox repo info from GitHub
-                    let githubJsonResponse = try JSONDecoder().decode(GithubResponseObject.self, from: data)
-                    self.versionInfoObject.emulatorUpdateObject = githubJsonResponse
-
-                    if let githubBuildVer = githubJsonResponse.tag_name {
-                        if githubBuildVer.hasPrefix("v") {
-                            self.emulatorOnlineVer = String(githubBuildVer.dropFirst())
-                            // Compare Github version with local version
-                            if self.emulatorOnlineVer != self.emulatorAppVer {
-                                self.numberOfUpdates += 1
-                            }
-                        }
-                        else {
-                            self.emulatorOnlineVer = "0"
-                        }
-                    }
-                    else {
-                        self.emulatorOnlineVer = "0"
-                    }
-
-                    // Check for latest 86Box ROMs
-                    self.fetchEmulatorRomsUpdateInfo()
-                } catch {
-                    // Connection error
-                    print("Error: \(error.localizedDescription)")
-                }
-            }
-            task.resume()
-        }
-    }
-
-    // Fetch 86Box ROMs update info from GitHub
-    private func fetchEmulatorRomsUpdateInfo() {
-        if let url = URL(string: "https://api.github.com/repos/86Box/roms/commits/master") {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.setValue(httpHeaderAcceptValue, forHTTPHeaderField: "Accept")
-            request.setValue(httpHeaderContentTypeValue, forHTTPHeaderField: "Content-Type")
-
-            let task = URLSession.shared.dataTask(with: request) {(data, response, error) in
-                guard let data = data else { return }
-
-                do {
-                    // Try getting the 86Box ROMs repo info from GitHub
-                    let githubJsonResponse = try JSONDecoder().decode(GithubResponseObject.self, from: data)
-                    self.versionInfoObject.romsUpdateObject = githubJsonResponse
-
-                    // Compare versions
-                    if let latestShaVersion = githubJsonResponse.sha {
-                        if let localShaVersion = self.userDefaults.string(forKey: "romsShaVersion") {
-                            if localShaVersion != String(latestShaVersion) {
-                                // New version found
-                                self.numberOfUpdates += 1
-                            }
-                        }
-                        else {
-                            // Enforce update when ROMs were not installed via MacBox
-                            self.numberOfUpdates += 1
-                        }
-                    }
-
-                    // Check for latest MacBox github version
-                    self.fetchMacBoxUpdateInfo()
-                } catch {
-                    print("Error: \(error.localizedDescription)")
-                }
-            }
-            task.resume()
-        }
-    }
-
-    // Fetch MacBox releases from our maintained fork.
-    private func fetchMacBoxUpdateInfo() {
-
-        guard let url = URL(
-            string: "https://api.github.com/repos/settloe99/MacBox/releases/latest"
-        ) else {
-            return
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue(
-            httpHeaderAcceptValue,
-            forHTTPHeaderField: "Accept"
-        )
-        request.setValue(
-            httpHeaderContentTypeValue,
-            forHTTPHeaderField: "Content-Type"
-        )
-
-        let task = URLSession.shared.dataTask(
-            with: request
-        ) { data, response, error in
-
-            if let error = error {
-                NSLog(
-                    "MacBox: Release check failed: %@",
-                    error.localizedDescription
-                )
-                self.updateVersionStatus()
-                return
-            }
-
-            guard let httpResponse = response as? HTTPURLResponse else {
-                self.updateVersionStatus()
-                return
-            }
-
-            // Our fork has no published release yet.
-            // This is not evidence that an update is available.
-            if httpResponse.statusCode == 404 {
-                self.versionInfoObject.macboxUpdateObject = nil
-                NSLog("MacBox: No published fork release available.")
-                self.updateVersionStatus()
-                return
-            }
-
-            guard httpResponse.statusCode == 200,
-                  let data = data else {
-                NSLog(
-                    "MacBox: Release API returned HTTP %d",
-                    httpResponse.statusCode
-                )
-                self.updateVersionStatus()
-                return
-            }
-
-            do {
-                let release = try JSONDecoder().decode(
-                    GithubResponseObject.self,
-                    from: data
-                )
-
-                self.versionInfoObject.macboxUpdateObject = release
-
-                if let latestVersion = release.tag_name {
-                    let installedVersion = Bundle.main.object(
-                        forInfoDictionaryKey: "CFBundleShortVersionString"
-                    ) as? String
-
-                    if let installedVersion = installedVersion,
-                       VersionInfoObject.macBoxReleaseComparison(
-                        installed: installedVersion,
-                        published: latestVersion
-                       ) == .orderedDescending {
-                        self.numberOfUpdates += 1
-                    }
-                }
-
-            } catch {
-                NSLog(
-                    "MacBox: Cannot decode fork release: %@",
-                    error.localizedDescription
-                )
-            }
-
-            self.updateVersionStatus()
-        }
-
-        task.resume()
-    }
-
-    // Update the version status
-    private func updateVersionStatus () {
-        DispatchQueue.main.async {
-            self.spinningProgressIndicator.stopAnimation(self)
             self.statusCheckMarkImage.isHidden = true
             self.statusXMarkImage.isHidden = true
             self.statusExclamationMarkImage.isHidden = true
 
-            // Enable version manager when online
-            if self.emulatorOnlineVer != "0" {
-                self.statusArrowImage.isHidden = false
-                self.statusButton.isEnabled = true
+            self.statusLabel.stringValue = NSLocalizedString(
+                "Checking for updates...",
+                comment: ""
+            )
+
+            self.spinningProgressIndicator.startAnimation(self)
+
+            NotificationCenter.default.post(
+                name: VersionInfoObject.updateCheckDidChange,
+                object: self
+            )
+
+            defer {
+
+                self.isUpdateCheckRunning = false
+
+                self.updateVersionStatus()
+
+                NotificationCenter.default.post(
+                    name: VersionInfoObject.updateCheckDidChange,
+                    object: self
+                )
             }
 
-            // Check for local build
-            if self.emulatorBuildVer == ".0.0" {
-                self.statusLabel.stringValue = String(format: NSLocalizedString("86Box v%@ (Local Build)", comment: ""), self.emulatorAppVer)
-                return
+            // Repeat the check if the selected channel changes
+            // before the current check has completed.
+            while true {
+
+                let channel =
+                    self.versionInfoObject.emulatorUpdateChannel
+
+                await self.performUpdateCheck(
+                    stableChannel: channel == "stable"
+                )
+
+                if channel ==
+                    self.versionInfoObject.emulatorUpdateChannel {
+
+                    break
+                }
+            }
+        }
+    }
+
+    // Fetch and decode one update endpoint.
+    private func fetchUpdatePayload<T: Decodable>(
+        _ type: T.Type,
+        from address: String
+    ) async throws -> T {
+
+        guard let url = URL(string: address),
+              url.scheme == "https" else {
+
+            throw NSError(
+                domain: "MacBox.UpdateCheck",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Invalid update endpoint."
+                ]
+            )
+        }
+
+        var request = URLRequest(url: url)
+
+        request.httpMethod = "GET"
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        request.setValue(
+            "MacBox",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        if url.host == "api.github.com" {
+
+            request.setValue(
+                httpHeaderAcceptValue,
+                forHTTPHeaderField: "Accept"
+            )
+
+            request.setValue(
+                httpHeaderContentTypeValue,
+                forHTTPHeaderField: "Content-Type"
+            )
+        }
+
+        let (data, response) =
+            try await URLSession.shared.data(for: request)
+
+        guard let http = response as? HTTPURLResponse else {
+
+            throw NSError(
+                domain: "MacBox.UpdateCheck",
+                code: 2,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Invalid update server response."
+                ]
+            )
+        }
+
+        guard http.statusCode == 200 else {
+
+            throw NSError(
+                domain: "MacBox.UpdateCheck",
+                code: http.statusCode,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Update server returned HTTP \(http.statusCode)."
+                ]
+            )
+        }
+
+        return try JSONDecoder().decode(
+            type,
+            from: data
+        )
+    }
+
+    // Resolve Assets availability using the installed
+    // emulator and the selected update channel.
+    @MainActor
+    private func checkAssetsForUpdate(
+        stableChannel: Bool
+    ) async -> (
+        availability: VersionInfoObject.UpdateAvailability,
+        status: AssetsInstaller.UpdateStatus?
+    ) {
+
+        #if DEBUG && !MACBOX_RELEASE_TEST
+
+        return (.notApplicable, nil)
+
+        #else
+
+        let candidate: URL
+
+        #if MACBOX_RELEASE_TEST
+
+        candidate = FileManager.default
+            .homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "MacBox-ReleaseTest/86Box.app",
+                isDirectory: true
+            )
+
+        #else
+
+        candidate = versionInfoObject.emulatorCustomUrl
+            ?? versionInfoObject.emulatorAutoUrl
+            ?? homeDirURL.appendingPathComponent(
+                "86Box.app",
+                isDirectory: true
+            )
+
+        #endif
+
+        let emulatorURL: URL?
+
+        if let bundle = Bundle(url: candidate),
+           bundle.bundleIdentifier == "net.86Box.86Box" {
+
+            emulatorURL = candidate.standardizedFileURL
+
+        } else {
+
+            emulatorURL = nil
+        }
+
+        let channel: AssetsRelease.Channel
+
+        if stableChannel {
+
+            // Stable Assets must match the installed emulator,
+            // not the latest available online emulator release.
+            guard let emulatorURL = emulatorURL else {
+
+                return (.notApplicable, nil)
             }
 
-            // Set version status
-            let updateString = self.numberOfUpdates == 1 ? NSLocalizedString("update", comment: "") : NSLocalizedString("updates", comment: "")
-            if self.emulatorBuildVer != "0" {
-                if self.emulatorOnlineVer != "0" && self.numberOfUpdates == 0 {
-                    // 86Box is installed, we're online and there's no updates available
-                    self.statusLabel.stringValue = String(format: NSLocalizedString("86Box v%@ (Build %@). Version status: up-to-date.", comment: ""), self.emulatorAppVer, self.emulatorBuildVer)
-                    self.statusCheckMarkImage.isHidden = false
-                }
-                else if self.emulatorOnlineVer != "0" && self.numberOfUpdates > 0 {
-                    // 86Box is installed, we're online and there's some updates available
-                    self.statusLabel.stringValue = String(format: NSLocalizedString("86Box v%@ (Build %@). Version status: %d %@ available.", comment: ""), self.emulatorAppVer, self.emulatorBuildVer, self.numberOfUpdates, updateString)
-                    self.statusExclamationMarkImage.isHidden = false
-                }
-                else {
-                    // 86Box is installed, but we're offline
-                    self.statusLabel.stringValue = String(format: NSLocalizedString("86Box v%@ (Build %@).", comment: ""), self.emulatorAppVer, self.emulatorBuildVer)
-                }
-            }
-            else {
-                // 86Box is not installed
-                self.statusLabel.stringValue = NSLocalizedString("86Box is not installed.", comment: "")
-                self.statusXMarkImage.isHidden = false
+            let infoPlistURL = emulatorURL.appendingPathComponent(
+                "Contents/Info.plist"
+            )
+
+            guard let data = try? Data(contentsOf: infoPlistURL),
+                  let info = (
+                    try? PropertyListSerialization.propertyList(
+                        from: data,
+                        options: [],
+                        format: nil
+                    )
+                  ) as? [String: Any],
+                  let version =
+                    info["CFBundleShortVersionString"] as? String,
+                  !version.isEmpty else {
+
+                return (.unavailable, nil)
             }
 
-            // Set status color to red when 86Box is not installed
-            if self.versionInfoObject.emulatorAutoUrl == nil && self.versionInfoObject.emulatorCustomUrl == nil {
-                self.statusLabel.textColor = .systemRed
+            channel = .stable(version: version)
+
+        } else {
+
+            channel = .experimental
+        }
+
+        do {
+
+            let status = try await AssetsInstaller.checkForUpdate(
+                channel: channel,
+                emulatorURL: emulatorURL
+            )
+
+            switch status {
+
+            case .install, .update:
+
+                return (.updateAvailable, status)
+
+            case .current:
+
+                return (.current, status)
+
+            case .bundled, .externallyInstalled:
+
+                return (.notApplicable, status)
             }
-            else {
-                self.statusLabel.textColor = .secondaryLabelColor
+
+        } catch {
+
+            NSLog(
+                "MacBox: Assets update check failed: %@",
+                error.localizedDescription
+            )
+
+            return (.unavailable, nil)
+        }
+
+        #endif
+    }
+
+    // Fetch all component information before publishing
+    // a new shared update snapshot.
+    @MainActor
+    private func performUpdateCheck(
+        stableChannel: Bool
+    ) async {
+
+        var results = VersionInfoObject.UpdateCheckResults()
+
+        var emulatorRelease: GithubResponseObject?
+        var romsRelease: GithubResponseObject?
+        var macboxRelease: GithubResponseObject?
+
+        var onlineEmulatorVersion = "0"
+
+        // ------------------------------------
+        // 86Box
+        // ------------------------------------
+
+        do {
+
+            if stableChannel {
+
+                let release = try await fetchUpdatePayload(
+                    GithubResponseObject.self,
+                    from: "https://api.github.com/repos/86Box/86Box/releases/latest"
+                )
+
+                guard let tag = release.tag_name,
+                      tag.hasPrefix("v"),
+                      tag.count > 1 else {
+
+                    throw NSError(
+                        domain: "MacBox.UpdateCheck",
+                        code: 3,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Invalid stable emulator version."
+                        ]
+                    )
+                }
+
+                emulatorRelease = release
+                onlineEmulatorVersion = String(tag.dropFirst())
+
+            } else {
+
+                let release = try await fetchUpdatePayload(
+                    JenkinsResponseObject.self,
+                    from: "https://ci.86box.net/job/86Box/lastStableBuild/api/json"
+                )
+
+                guard let build = release.number else {
+
+                    throw NSError(
+                        domain: "MacBox.UpdateCheck",
+                        code: 4,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Invalid experimental emulator build."
+                        ]
+                    )
+                }
+
+                emulatorRelease =
+                    release.toGithubResponseObject()
+
+                onlineEmulatorVersion = String(build)
             }
+
+        } catch {
+
+            results.emulator = .unavailable
+
+            NSLog(
+                "MacBox: Emulator update check failed: %@",
+                error.localizedDescription
+            )
+        }
+
+        // ------------------------------------
+        // 86Box ROMs
+        // ------------------------------------
+
+        do {
+
+            let release = try await fetchUpdatePayload(
+                GithubResponseObject.self,
+                from: "https://api.github.com/repos/86Box/roms/commits/master"
+            )
+
+            guard let sha = release.sha,
+                  !sha.isEmpty else {
+
+                throw NSError(
+                    domain: "MacBox.UpdateCheck",
+                    code: 5,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Invalid ROM revision."
+                    ]
+                )
+            }
+
+            romsRelease = release
+
+        } catch {
+
+            results.roms = .unavailable
+
+            NSLog(
+                "MacBox: ROM update check failed: %@",
+                error.localizedDescription
+            )
+        }
+
+        // ------------------------------------
+        // MacBox
+        // ------------------------------------
+
+        do {
+
+            macboxRelease = try await fetchUpdatePayload(
+                GithubResponseObject.self,
+                from: "https://api.github.com/repos/settloe99/MacBox/releases/latest"
+            )
+
+        } catch {
+
+            results.macbox = .unavailable
+
+            NSLog(
+                "MacBox: Application update check failed: %@",
+                error.localizedDescription
+            )
+        }
+
+        // ------------------------------------
+        // 86Box Assets
+        // ------------------------------------
+
+        let assetsResult = await checkAssetsForUpdate(
+            stableChannel: stableChannel
+        )
+
+        results.assets = assetsResult.availability
+
+        // ------------------------------------
+        // Calculate availability using the
+        // currently installed component versions.
+        // ------------------------------------
+
+        if emulatorRelease != nil {
+
+            let installedVersion = stableChannel
+                ? emulatorAppVer
+                : emulatorBuildVer
+
+            results.emulator =
+                onlineEmulatorVersion == installedVersion
+                    ? .current
+                    : .updateAvailable
+        }
+
+        // Refresh local ROM discovery before comparing
+        // the installed and published revisions.
+        #if !DEBUG && !MACBOX_RELEASE_TEST
+        checkForRoms()
+        #endif
+
+        if let remoteSHA = romsRelease?.sha {
+
+            let localSHA = userDefaults.string(
+                forKey: "romsShaVersion"
+            )
+
+            let romsAreCurrent =
+                versionInfoObject.hasInstalledRoms &&
+                localSHA == String(remoteSHA)
+
+            results.roms = romsAreCurrent
+                ? .current
+                : .updateAvailable
+        }
+
+        if let release = macboxRelease {
+
+            let installedVersion = Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString"
+            ) as? String
+
+            let comparison =
+                VersionInfoObject.macBoxReleaseComparison(
+                    installed: installedVersion,
+                    published: release.tag_name
+                )
+
+            if let comparison = comparison {
+
+                results.macbox =
+                    comparison == .orderedDescending
+                        ? .updateAvailable
+                        : .current
+
+            } else {
+
+                results.macbox = .unavailable
+                macboxRelease = nil
+            }
+        }
+
+        // ------------------------------------
+        // Publish the completed snapshot.
+        // ------------------------------------
+
+        versionInfoObject.emulatorUpdateObject =
+            emulatorRelease
+
+        versionInfoObject.romsUpdateObject =
+            romsRelease
+
+        versionInfoObject.macboxUpdateObject =
+            macboxRelease
+
+        versionInfoObject.assetsUpdateStatus =
+            assetsResult.status
+
+        versionInfoObject.updateResults = results
+
+        emulatorOnlineVer = onlineEmulatorVersion
+
+        NSLog(
+            "MacBox: Update check completed. %d updates available.",
+            numberOfUpdates
+        )
+    }
+
+    // Update the main window using the shared results.
+    @MainActor
+    private func updateVersionStatus() {
+
+        spinningProgressIndicator.stopAnimation(self)
+
+        statusCheckMarkImage.isHidden = true
+        statusXMarkImage.isHidden = true
+        statusExclamationMarkImage.isHidden = true
+
+        // Version Manager remains accessible even when
+        // one or more online checks have failed.
+        statusArrowImage.isHidden = false
+        statusButton.isEnabled = true
+
+        if versionInfoObject.emulatorAutoUrl == nil &&
+            versionInfoObject.emulatorCustomUrl == nil {
+
+            statusLabel.textColor = .systemRed
+
+        } else {
+
+            statusLabel.textColor = .secondaryLabelColor
+        }
+
+        // Preserve local-build presentation.
+        if emulatorBuildVer == ".0.0" {
+
+            statusLabel.stringValue = String(
+                format: NSLocalizedString(
+                    "86Box v%@ (Local Build)",
+                    comment: ""
+                ),
+                emulatorAppVer
+            )
+
+            return
+        }
+
+        // Preserve missing-emulator presentation.
+        guard emulatorBuildVer != "0" else {
+
+            statusLabel.stringValue = NSLocalizedString(
+                "86Box is not installed.",
+                comment: ""
+            )
+
+            statusXMarkImage.isHidden = false
+
+            return
+        }
+
+        let results = versionInfoObject.updateResults
+
+        let updateString = numberOfUpdates == 1
+            ? NSLocalizedString("update", comment: "")
+            : NSLocalizedString("updates", comment: "")
+
+        if numberOfUpdates > 0 {
+
+            statusLabel.stringValue = String(
+                format: NSLocalizedString(
+                    "86Box v%@ (Build %@). Version status: %d %@ available.",
+                    comment: ""
+                ),
+                emulatorAppVer,
+                emulatorBuildVer,
+                numberOfUpdates,
+                updateString
+            )
+
+            if results.hasUnavailableChecks {
+
+                statusLabel.stringValue += NSLocalizedString(
+                    " Some checks failed.",
+                    comment: ""
+                )
+            }
+
+            statusExclamationMarkImage.isHidden = false
+
+        } else if results.hasUnavailableChecks {
+
+            statusLabel.stringValue = String(
+                format: NSLocalizedString(
+                    "86Box v%@ (Build %@). Version status: unable to check.",
+                    comment: ""
+                ),
+                emulatorAppVer,
+                emulatorBuildVer
+            )
+
+        } else {
+
+            statusLabel.stringValue = String(
+                format: NSLocalizedString(
+                    "86Box v%@ (Build %@). Version status: up-to-date.",
+                    comment: ""
+                ),
+                emulatorAppVer,
+                emulatorBuildVer
+            )
+
+            statusCheckMarkImage.isHidden = false
         }
     }
 

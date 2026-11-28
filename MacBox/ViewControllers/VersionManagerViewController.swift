@@ -84,9 +84,21 @@ class VersionManagerViewController: NSViewController {
 
     private var assetsStatus: AssetsInstaller.UpdateStatus?
     private var assetsBusy = false
-    private var assetsRefreshPending = false
     private var assetsUpdatedEmulatorURL: URL?
     private var assetsDownloadProgressID: UUID?
+
+    // Report active installations to the shared coordinator.
+    var hasActiveComponentInstallation: Bool {
+
+        guard isViewLoaded else {
+            return false
+        }
+
+        return assetsBusy ||
+            !emulatorUpdateProgressIndicator.isHidden ||
+            !romsUpdateProgressIndicator.isHidden ||
+            !macboxUpdateProgressIndicator.isHidden
+    }
 
     // View did load
     override func viewDidLoad() {
@@ -103,14 +115,32 @@ class VersionManagerViewController: NSViewController {
         assetsIconImageView.contentTintColor = nil
         assetsIconImageView.imageScaling = .scaleProportionallyUpOrDown
 
-        refreshAssetsStatus()
+        MainViewController.instance.registerVersionManager(self)
     }
 
     // View will appear
     override func viewWillAppear() {
-        // Remove fullscreen window button
+
+        super.viewWillAppear()
+
+        // Remove fullscreen window button.
         self.view.window?.styleMask.remove(.fullScreen)
         self.view.window?.styleMask.remove(.resizable)
+
+        NotificationCenter.default.removeObserver(
+            self,
+            name: VersionInfoObject.updateCheckDidChange,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sharedUpdateCheckDidChange(_:)),
+            name: VersionInfoObject.updateCheckDidChange,
+            object: MainViewController.instance
+        )
+
+        renderSharedUpdateState()
     }
 
     // View did layout
@@ -124,7 +154,16 @@ class VersionManagerViewController: NSViewController {
 
     // View will disappear
     override func viewWillDisappear() {
-        // Cancel all download tasks
+
+        super.viewWillDisappear()
+
+        NotificationCenter.default.removeObserver(
+            self,
+            name: VersionInfoObject.updateCheckDidChange,
+            object: nil
+        )
+
+        // Cancel all active download tasks.
         for downloadTask in downloadTasks {
             downloadTask.downloadTask.cancel()
         }
@@ -279,44 +318,15 @@ class VersionManagerViewController: NSViewController {
 
         // Config views initial properties
         private func configView() {
-            // Populate update info
-            populateEmulatorUpdateInfo()
-            populateRomsUpdateInfo()
-            populateMacBoxUpdateInfo()
-            // Set update buttons visibility
-            setUpdateButtons()
 
-                #if MACBOX_RELEASE_TEST
-                let testApp = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("MacBox-ReleaseTest/86Box.app")
+        // Initialise installation progress indicators.
+        emulatorUpdateProgressIndicator.isHidden = true
+        romsUpdateProgressIndicator.isHidden = true
+        assetsUpdateProgressIndicator.isHidden = true
+        macboxUpdateProgressIndicator.isHidden = true
 
-                emulatorUpdateButton.title = FileManager.default.fileExists(
-                    atPath: testApp.path
-                ) ? "Update" : "Install"
-
-                emulatorUpdateButton.isEnabled = updaterPermitted(.emulator)
-
-                // Enable ROM installation in the isolated Release-Test laboratory.
-                // The button action and managedRomsDestination() enforce the
-                // laboratory destination before installation can begin.
-                romsUpdateButton.isEnabled = true
-
-                macboxUpdateButton.isEnabled = false
-
-                #elseif DEBUG
-                let devApp = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("MacBox-Dev/86Box.app")
-
-                emulatorUpdateButton.title = FileManager.default.fileExists(
-                    atPath: devApp.path
-                ) ? "Update" : "Install"
-
-                emulatorUpdateButton.isEnabled = updaterPermitted(.emulator)
-                romsUpdateButton.isEnabled = false
-                macboxUpdateButton.isEnabled = false
-                #endif
-
-        }
+        renderSharedUpdateState()
+    }
 
     // MARK: - 86Box Assets installation
 
@@ -330,7 +340,8 @@ class VersionManagerViewController: NSViewController {
 
         #else
 
-        guard !assetsBusy,
+        guard !MainViewController.instance.isUpdateCheckRunning,
+              !assetsBusy,
               emulatorUpdateProgressIndicator.isHidden,
               let status = assetsStatus else {
             return
@@ -383,9 +394,8 @@ class VersionManagerViewController: NSViewController {
                 self.emulatorUpdateButton.isEnabled =
                     emulatorButtonWasEnabled
 
-                self.refreshAssetsStatus(
-                    preserveStatusText: true
-                )
+                MainViewController.instance
+                    .refreshUpdatesAfterInstallation()
             }
 
             do {
@@ -685,16 +695,92 @@ class VersionManagerViewController: NSViewController {
         assetsUpdateProgressIndicator.isHidden = false
     }
 
-    private func refreshAssetsStatus(
-        preserveStatusText: Bool = false
+    // MARK: - Shared update-state presentation
+
+    @objc private func sharedUpdateCheckDidChange(
+        _ notification: Notification
     ) {
 
-        guard !assetsBusy else {
-            assetsRefreshPending = true
+        renderSharedUpdateState()
+    }
+
+    private func renderSharedUpdateState() {
+
+        let mainVC = MainViewController.instance!
+
+        let versionInfoObject = mainVC.versionInfoObject
+
+        if mainVC.isUpdateCheckRunning {
+
+            let checking = NSLocalizedString(
+                "Checking for updates...",
+                comment: ""
+            )
+
+            // Do not modify active installation controls.
+            if emulatorUpdateProgressIndicator.isHidden {
+
+                emulatorUpdateButton.isHidden = true
+                emulatorUpdateCheckImageView.isHidden = true
+                emulatorUpdateDateTextField.stringValue = checking
+                emulatorUpdateDateTextField.toolTip = nil
+            }
+
+            if romsUpdateProgressIndicator.isHidden {
+
+                romsUpdateButton.isHidden = true
+                romsUpdateCheckImageView.isHidden = true
+                romsUpdateDateTextField.stringValue = checking
+                romsUpdateDateTextField.toolTip = nil
+            }
+
+            if macboxUpdateProgressIndicator.isHidden {
+
+                macboxUpdateButton.isHidden = true
+                macboxUpdateCheckImageView.isHidden = true
+                macboxUpdateDateTextField.stringValue = checking
+                macboxUpdateDateTextField.toolTip = nil
+            }
+
+            if !assetsBusy &&
+                assetsUpdateProgressIndicator.isHidden {
+
+                renderAssetsUnavailable(checking)
+            }
+
             return
         }
 
-        assetsRefreshPending = false
+        isStableChannel =
+            versionInfoObject.emulatorUpdateChannel == "stable"
+
+        // Refresh release information only when the
+        // corresponding installation is not active.
+        if emulatorUpdateProgressIndicator.isHidden {
+            populateEmulatorUpdateInfo()
+        }
+
+        if romsUpdateProgressIndicator.isHidden {
+            populateRomsUpdateInfo()
+        }
+
+        if macboxUpdateProgressIndicator.isHidden {
+            populateMacBoxUpdateInfo()
+        }
+
+        setUpdateButtons()
+
+        // Consume the detailed Assets result from
+        // the shared update coordinator.
+        guard !assetsBusy else {
+            return
+        }
+
+        if let status = versionInfoObject.assetsUpdateStatus {
+
+            renderAssetsStatus(status)
+            return
+        }
 
         #if DEBUG && !MACBOX_RELEASE_TEST
 
@@ -702,72 +788,27 @@ class VersionManagerViewController: NSViewController {
             "Disabled in Debug builds"
         )
 
-        return
-
         #else
 
-        let emulatorURL = assetsEmulatorURL()
+        switch versionInfoObject.updateResults.assets {
 
-        guard let channel = assetsReleaseChannel(
-            emulatorURL: emulatorURL
-        ) else {
+        case .notApplicable:
 
             renderAssetsUnavailable(
                 "Install 86Box first"
             )
 
-            return
-        }
+        case .notChecked:
 
-        assetsBusy = true
-        assetsStatus = nil
+            renderAssetsUnavailable(
+                "Not checked"
+            )
 
-                renderAssetsProgress(
-            preserveStatusText
-                ? nil
-                : "Checking for updates..."
-        )
+        default:
 
-        Task { @MainActor in
-
-            defer {
-                self.assetsBusy = false
-
-                if self.assetsRefreshPending {
-                    self.refreshAssetsStatus()
-                }
-            }
-
-            do {
-
-                let status =
-                    try await AssetsInstaller.checkForUpdate(
-                        channel: channel,
-                        emulatorURL: emulatorURL
-                    )
-
-                                guard !self.assetsRefreshPending else {
-                    return
-                }
-
-                self.renderAssetsStatus(status)
-
-            } catch {
-
-                guard !self.assetsRefreshPending else {
-                    return
-                }
-
-                self.renderAssetsUnavailable(
-                    "Unable to check",
-                    detail: error.localizedDescription
-                )
-
-                NSLog(
-                    "MacBox Assets check failed: %@",
-                    error.localizedDescription
-                )
-            }
+            renderAssetsUnavailable(
+                "Unable to check"
+            )
         }
 
         #endif
@@ -898,126 +939,165 @@ class VersionManagerViewController: NSViewController {
         macboxReleaseNoteTextView.string = release.body ?? "-"
     }
 
-    // Set update buttons visibility
-    private func setUpdateButtons() {
-        let versionInfoObject = MainViewController.instance.versionInfoObject
+    // Apply a shared availability result without disturbing
+    // an active installation or its progress indicator.
+    private func applyUpdateAvailability(
+        _ availability: VersionInfoObject.UpdateAvailability,
+        button: NSButton,
+        checkImage: NSImageView,
+        progress: NSProgressIndicator,
+        statusField: NSTextField,
+        permitted: Bool
+    ) {
 
-        emulatorUpdateButton.isHidden = false
-        emulatorUpdateCheckImageView.isHidden = true
-        emulatorUpdateProgressIndicator.isHidden = true
-
-        romsUpdateButton.isHidden = false
-        romsUpdateCheckImageView.isHidden = true
-        romsUpdateProgressIndicator.isHidden = true
-
-        macboxUpdateButton.isHidden = false
-        macboxUpdateCheckImageView.isHidden = true
-        macboxUpdateProgressIndicator.isHidden = true
-
-        // Compare 86Box version
-        if let emulatorOnlineVersion = versionInfoObject.emulatorUpdateObject?.tag_name {
-            if isStableChannel {
-                // Stable: compare app version
-                if emulatorOnlineVersion.dropFirst() == emulatorAppVer {
-                    emulatorUpdateButton.isHidden = true
-                    emulatorUpdateCheckImageView.isHidden = false
-                }
-            }
-            else {
-                // Experimental: compare build version
-                if emulatorOnlineVersion == emulatorBuildVer {
-                    emulatorUpdateButton.isHidden = true
-                    emulatorUpdateCheckImageView.isHidden = false
-                }
-            }
+        guard progress.isHidden else {
+            return
         }
 
-        // Set ROM button label based on installation state.
-        #if MACBOX_RELEASE_TEST
-        let romsInstalled: Bool
+        button.isHidden = true
+        button.isEnabled = false
+        checkImage.isHidden = true
 
-        if let destination = try? managedRomsDestination() {
-            let machines = destination.appendingPathComponent(
-                "machines",
-                isDirectory: true
+        switch availability {
+
+        case .updateAvailable:
+
+            button.isHidden = false
+            button.isEnabled = permitted
+
+        case .current:
+
+            checkImage.isHidden = false
+
+        case .unavailable:
+
+            statusField.stringValue = NSLocalizedString(
+                "Unable to check",
+                comment: ""
             )
 
-            var isDirectory: ObjCBool = false
+            statusField.toolTip = nil
 
-            romsInstalled = FileManager.default.fileExists(
-                atPath: machines.path,
-                isDirectory: &isDirectory
-            ) && isDirectory.boolValue
-        } else {
-            romsInstalled = false
+        case .notChecked:
+
+            statusField.stringValue = NSLocalizedString(
+                "Not checked",
+                comment: ""
+            )
+
+            statusField.toolTip = nil
+
+        case .notApplicable:
+
+            statusField.stringValue = NSLocalizedString(
+                "Not applicable",
+                comment: ""
+            )
+
+            statusField.toolTip = nil
         }
+    }
 
-        romsUpdateButton.title = romsInstalled
-            ? NSLocalizedString("Update", comment: "")
-            : NSLocalizedString("Install", comment: "")
+    private func setUpdateButtons() {
+
+        let versionInfoObject =
+            MainViewController.instance.versionInfoObject
+
+        let results = versionInfoObject.updateResults
+
+        let emulatorInstalled: Bool
+        let romsPermitted: Bool
+        let macboxPermitted: Bool
+
+        #if MACBOX_RELEASE_TEST
+
+        let testApp = FileManager.default
+            .homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "MacBox-ReleaseTest/86Box.app"
+            )
+
+        emulatorInstalled = FileManager.default.fileExists(
+            atPath: testApp.path
+        )
+
+        romsPermitted = true
+        macboxPermitted = false
+
+        #elseif DEBUG
+
+        let devApp = FileManager.default
+            .homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "MacBox-Dev/86Box.app"
+            )
+
+        emulatorInstalled = FileManager.default.fileExists(
+            atPath: devApp.path
+        )
+
+        romsPermitted = false
+        macboxPermitted = false
 
         #else
-        if versionInfoObject.romsUrls.isEmpty {
-            romsUpdateButton.title = NSLocalizedString("Install", comment: "")
-        } else {
-            romsUpdateButton.title = NSLocalizedString("Update", comment: "")
-        }
+
+        let installedURL =
+            versionInfoObject.emulatorCustomUrl
+            ?? versionInfoObject.emulatorAutoUrl
+
+        emulatorInstalled = installedURL.map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } ?? false
+
+        romsPermitted = true
+        macboxPermitted = updaterPermitted(.macbox)
+
         #endif
 
-        // Compare the installed ROM revision with the latest
-        // revision reported by GitHub.
-        if let remoteSha = versionInfoObject.romsUpdateObject?.sha,
-           let localSha = userDefaults.string(forKey: "romsShaVersion"),
-           localSha == String(remoteSha) {
+        if emulatorUpdateProgressIndicator.isHidden {
 
-            #if MACBOX_RELEASE_TEST
-            // Release-Test uses the isolated ROM laboratory.
-            let installedRomsAvailable = romsInstalled
-            #else
-            // Preserve the original production ROM discovery.
-            let installedRomsAvailable = !versionInfoObject.romsUrls.isEmpty
-            #endif
-
-            if installedRomsAvailable {
-                romsUpdateButton.isHidden = true
-                romsUpdateCheckImageView.isHidden = false
-            }
-        }
-
-        // Compare MacBox version only when a release exists.
-        if let onlineVersion = versionInfoObject.macboxUpdateObject?.tag_name,
-           !onlineVersion.isEmpty {
-
-            let installedVersion = Bundle.main.object(
-                forInfoDictionaryKey: "CFBundleShortVersionString"
-            ) as? String
-
-            let comparison = VersionInfoObject.macBoxReleaseComparison(
-                installed: installedVersion,
-                published: onlineVersion
+            emulatorUpdateButton.title = NSLocalizedString(
+                emulatorInstalled ? "Update" : "Install",
+                comment: ""
             )
-
-            if comparison == nil {
-                // Invalid or unavailable version information.
-                macboxUpdateButton.isHidden = true
-                macboxUpdateCheckImageView.isHidden = true
-
-            } else if comparison != .orderedDescending {
-                // Installed version matches or exceeds the published release.
-                macboxUpdateButton.isHidden = true
-                macboxUpdateCheckImageView.isHidden = false
-            } else {
-                // A strictly newer published release is available.
-                macboxUpdateButton.isHidden = false
-                macboxUpdateCheckImageView.isHidden = true
-            }
-
-        } else {
-            // No valid release information.
-            // Neither an Update button nor a green tick is appropriate.
-            macboxUpdateButton.isHidden = true
-            macboxUpdateCheckImageView.isHidden = true
         }
+
+        if romsUpdateProgressIndicator.isHidden {
+
+            romsUpdateButton.title = NSLocalizedString(
+                versionInfoObject.hasInstalledRoms
+                    ? "Update"
+                    : "Install",
+                comment: ""
+            )
+        }
+
+        applyUpdateAvailability(
+            results.emulator,
+            button: emulatorUpdateButton,
+            checkImage: emulatorUpdateCheckImageView,
+            progress: emulatorUpdateProgressIndicator,
+            statusField: emulatorUpdateDateTextField,
+            permitted: updaterPermitted(.emulator) && !assetsBusy
+        )
+
+        applyUpdateAvailability(
+            results.roms,
+            button: romsUpdateButton,
+            checkImage: romsUpdateCheckImageView,
+            progress: romsUpdateProgressIndicator,
+            statusField: romsUpdateDateTextField,
+            permitted: romsPermitted
+        )
+
+        applyUpdateAvailability(
+            results.macbox,
+            button: macboxUpdateButton,
+            checkImage: macboxUpdateCheckImageView,
+            progress: macboxUpdateProgressIndicator,
+            statusField: macboxUpdateDateTextField,
+            permitted: macboxPermitted
+        )
     }
 
     // Fetch 86Box updated macOS binary
@@ -1175,15 +1255,16 @@ class VersionManagerViewController: NSViewController {
                 buildVersion
             )
 
-            // Refresh Assets compatibility and installation status
-            // using the newly installed emulator.
+            // Preserve the newly installed emulator information.
+            emulatorAppVer = appVersion
+            emulatorBuildVer = buildVersion
             assetsUpdatedEmulatorURL = installationURL
 
+            // checkFor86Box() already requests a shared check,
+            // including Assets compatibility and availability.
             NSLog(
-                "MacBox: Refreshing 86Box Assets after emulator installation."
+                "MacBox: Shared update refresh requested after emulator installation."
             )
-
-            refreshAssetsStatus()
 
         } catch {
             NSLog(
@@ -1894,10 +1975,36 @@ class VersionManagerViewController: NSViewController {
 
     // Download 86Box ROMs file
     private func downloadRomsFile(url: URL) {
+
+        guard let revision = MainViewController.instance
+            .versionInfoObject.romsUpdateObject?.sha,
+
+              revision.range(
+                of: "^[0-9a-fA-F]{40}$",
+                options: .regularExpression
+              ) != nil else {
+
+            romsUpdateProgressIndicator.isHidden = true
+            romsUpdateButton.isHidden = false
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "ROM revision unavailable"
+            alert.informativeText =
+                "Check for updates again before retrying."
+
+            alert.runModal()
+
+            return
+        }
+
         let sessionConfig = URLSessionConfiguration.default
         let session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: OperationQueue.main)
 
         let downloadTask = session.downloadTask(with: url)
+
+        // Associate the selected revision with this download.
+        downloadTask.taskDescription = revision
 
         let downloadInfo = DownloadInfo(
             type: .roms,
@@ -2207,7 +2314,10 @@ class VersionManagerViewController: NSViewController {
     }
 
     // Update 86Box ROMs with the downloaded revision.
-    private func updateRomsFile(location: URL) {
+    private func updateRomsFile(
+        location: URL,
+        revision: String
+    ) {
         #if DEBUG
         NSLog("MacBoxDev: ROM installation blocked.")
         return
@@ -2218,16 +2328,21 @@ class VersionManagerViewController: NSViewController {
                 downloadedFile: location
             )
 
-            if let sha = MainViewController.instance
-                .versionInfoObject.romsUpdateObject?.sha {
-                userDefaults.set(sha, forKey: "romsShaVersion")
-            }
+            // Record the revision associated with the
+            // successfully installed download.
+            userDefaults.set(
+                revision,
+                forKey: "romsShaVersion"
+            )
 
             romsUpdateProgressIndicator.isHidden = true
             romsUpdateButton.isHidden = true
             romsUpdateCheckImageView.isHidden = false
 
             NSLog("MacBox: ROM installation completed.")
+
+            MainViewController.instance
+                .refreshUpdatesAfterInstallation()
         } catch {
             romsUpdateProgressIndicator.isHidden = true
             romsUpdateButton.isHidden = false
@@ -3626,7 +3741,12 @@ exit "$STATUS"
 
     // 86Box update button action
     @IBAction func emulatorUpdateButtonAction(_ sender: NSButton) {
-        guard updaterPermitted(.emulator) else { return }
+
+        guard !MainViewController.instance.isUpdateCheckRunning,
+              !assetsBusy,
+              updaterPermitted(.emulator) else {
+            return
+        }
 
         emulatorUpdateButton.isHidden = true
         emulatorUpdateProgressIndicator.isHidden = false
@@ -3686,6 +3806,10 @@ exit "$STATUS"
         }
         #endif
 
+        guard !MainViewController.instance.isUpdateCheckRunning else {
+            return
+        }
+
         romsUpdateButton.isHidden = true
         romsUpdateProgressIndicator.isHidden = false
 
@@ -3695,7 +3819,11 @@ exit "$STATUS"
 
     // MacBox update button action
     @IBAction func macboxUpdateButtonAction(_ sender: NSButton) {
-        guard updaterPermitted(.macbox) else { return }
+
+        guard !MainViewController.instance.isUpdateCheckRunning,
+              updaterPermitted(.macbox) else {
+            return
+        }
 
         macboxUpdateButton.isHidden = true
         macboxUpdateProgressIndicator.isHidden = false
@@ -3770,7 +3898,32 @@ extension VersionManagerViewController: URLSessionDownloadDelegate {
             updateEmulatorBinary(location: location)
 
         } else if info.type == .roms {
-            updateRomsFile(location: location)
+
+            guard let revision = downloadTask.taskDescription,
+
+                  revision.range(
+                    of: "^[0-9a-fA-F]{40}$",
+                    options: .regularExpression
+                  ) != nil else {
+
+                info.progressIndicator.isHidden = true
+                info.updateButton.isHidden = false
+
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "ROM installation cancelled"
+                alert.informativeText =
+                    "The downloaded ROM revision could not be identified."
+
+                alert.runModal()
+
+                return
+            }
+
+            updateRomsFile(
+                location: location,
+                revision: revision
+            )
 
         } else if info.type == .macbox {
 
@@ -3915,16 +4068,34 @@ extension VersionManagerViewController: URLSessionDownloadDelegate {
     }
 
     // Handle download error
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let info = downloadTasks.first(where: { $0.downloadTask == task }),
-              let error = error
-        else {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+
+        defer {
+
+            downloadTasks.removeAll {
+                $0.downloadTask == task
+            }
+
+            session.finishTasksAndInvalidate()
+        }
+
+        guard let info = downloadTasks.first(where: {
+            $0.downloadTask == task
+        }), let error = error else {
+
             return
         }
 
         info.progressIndicator.isHidden = true
         info.updateButton.isHidden = false
 
-        print("Error: \(error.localizedDescription)")
+        NSLog(
+            "MacBox: Download failed: %@",
+            error.localizedDescription
+        )
     }
 }

@@ -15,6 +15,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Retained until the user approves installation.
     private var preparedLegacyMigrationZIP: URL?
 
+    // Permit application-level update checks while
+    // Version Manager is the active modal window.
+    @MainActor
+    @objc var worksWhenModal: Bool {
+
+        return NSApp.modalWindow?.contentViewController
+            is VersionManagerViewController
+    }
+
+    // Manually check all four managed components for updates.
+    @MainActor
+    @IBAction func checkForUpdatesMenuAction(_ sender: Any?) {
+
+        // Do not initiate checks during unrelated modal
+        // dialogs, installation confirmations or alerts.
+        if let modalWindow = NSApp.modalWindow {
+
+            guard modalWindow.contentViewController
+                is VersionManagerViewController else {
+                return
+            }
+        }
+
+        guard let mainVC = MainViewController.instance else {
+            return
+        }
+
+        mainVC.checkForUpdatesManually()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
 
         #if !DEBUG && !MACBOX_RELEASE_TEST
