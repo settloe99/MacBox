@@ -588,6 +588,286 @@ extension VMStorageRelocationPlan {
     // Keep the remaining configuration intact so that
     // the emulator can initialise the duplicate normally.
 
+    // MARK: - Configuration-only duplication
+
+    static func sanitiseConfigurationOnlyDuplicate(
+        in configuration: String
+    ) throws -> String {
+
+        // Remove complete hard disk configurations,
+        // including geometry, speed and bus assignments.
+
+        let hardDiskKeys = try NSRegularExpression(
+            pattern: #"^hdd_[0-9]+_.+$"#
+        )
+
+        // Detach removable media without removing
+        // the emulated drive or its hardware settings.
+
+        let removableMediaKeys = try NSRegularExpression(
+
+            pattern: #"^(?:fdd|cdrom|zip|mo|rdisk|tape|cartridge)_[0-9]+_(?:fn|file|filename|image|image_path|image_history(?:_[0-9]+)?|host_drive|host_device|writeprot|write_protected|position|folder|folder_path|folder_image|prev_image|previous_image|previous_image_path)$"#
+        )
+
+        let cassetteMediaKeys = try NSRegularExpression(
+
+            pattern: #"^cassette_(?:file|fn|filename|image_path|image_history(?:_[0-9]+)?|position|mode|append|writeprot|ui_writeprot)$"#
+        )
+
+        func matches(
+            _ expression: NSRegularExpression,
+            _ value: String
+        ) -> Bool {
+
+            expression.firstMatch(
+
+                in: value,
+
+                range: NSRange(
+                    location: 0,
+                    length: (value as NSString).length
+                )
+
+            ) != nil
+        }
+
+        // Normalise line endings before processing
+        // individual configuration lines.
+
+        let normalised = configuration
+            .replacingOccurrences(
+                of: "\r\n",
+                with: "\n"
+            )
+            .replacingOccurrences(
+                of: "\r",
+                with: "\n"
+            )
+
+        var section = ""
+
+        var retained: [String] = []
+
+        for line in normalised.components(
+            separatedBy: "\n"
+        ) {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            if trimmed.hasPrefix("["),
+            trimmed.hasSuffix("]") {
+
+                section = String(
+                    trimmed.dropFirst().dropLast()
+                )
+                .trimmingCharacters(
+                    in: .whitespaces
+                )
+                .lowercased()
+
+                if section != "hard disks" {
+
+                    retained.append(line)
+                }
+
+                continue
+            }
+
+            // Do not inherit any settings belonging
+            // to the original hard disk definitions.
+
+            if section == "hard disks" {
+
+                continue
+            }
+
+            guard !trimmed.isEmpty,
+
+                !trimmed.hasPrefix("#"),
+
+                !trimmed.hasPrefix(";"),
+
+                let equals = trimmed.firstIndex(
+                    of: "="
+                ) else {
+
+                retained.append(line)
+
+                continue
+            }
+
+            let key = String(
+                trimmed[..<equals]
+            )
+            .trimmingCharacters(
+                in: .whitespaces
+            )
+            .lowercased()
+
+            if matches(hardDiskKeys, key) ||
+
+                matches(removableMediaKeys, key) ||
+
+                matches(cassetteMediaKeys, key) ||
+
+                key == "floppy_tape_file" {
+
+                continue
+            }
+
+            retained.append(line)
+        }
+
+        // Reuse the machine identity handling
+        // verified during full VM duplication.
+
+        return resetDuplicateMachineIdentity(
+
+            in: retained.joined(
+                separator: "\n"
+            )
+        )
+    }
+
+    // Prepare a hardware-only VM configuration.
+    //
+    // Only configuration resources such as internal
+    // shader files may remain attached.
+
+    static func prepareConfigurationOnlyDuplicate(
+        in configuration: String,
+        source: URL,
+        destination: URL
+    ) throws -> String {
+
+        let source = source.standardizedFileURL
+
+        let destination =
+            destination.standardizedFileURL
+
+        let sanitised =
+            try sanitiseConfigurationOnlyDuplicate(
+
+                in: configuration
+            )
+
+        let shaderRoot = source
+            .appendingPathComponent(
+                "shaders",
+                isDirectory: true
+            )
+
+        let shaderKeys = try NSRegularExpression(
+            pattern: #"^(?:video_gl_shader|shader[0-9]+)$"#
+        )
+
+        for line in sanitised.components(
+            separatedBy: "\n"
+        ) {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespaces
+            )
+
+            guard !trimmed.hasPrefix("#"),
+
+                !trimmed.hasPrefix(";"),
+
+                let equals = trimmed.firstIndex(
+                    of: "="
+                ) else {
+
+                continue
+            }
+
+            let key = String(
+                trimmed[..<equals]
+            )
+            .trimmingCharacters(
+                in: .whitespaces
+            )
+            .lowercased()
+
+            guard shaderKeys.firstMatch(
+
+                in: key,
+
+                range: NSRange(
+                    location: 0,
+                    length: (key as NSString).length
+                )
+
+            ) != nil else {
+
+                continue
+            }
+
+            let value = String(
+
+                trimmed[
+                    trimmed.index(after: equals)...
+                ]
+
+            ).trimmingCharacters(
+                in: .whitespaces
+            )
+
+            if value.isEmpty {
+
+                continue
+            }
+
+            let shader = URL(
+
+                fileURLWithPath:
+
+                    value.hasPrefix("/")
+                        ? value
+                        : source.path + "/" + value
+
+            ).standardizedFileURL
+
+            // Configuration-only copies must not
+            // depend on external shader directories
+            // or unrelated files inside the source VM.
+
+            try requireDirectory(shaderRoot)
+
+            guard shader.path.hasPrefix(
+                    shaderRoot.path + "/"
+                ),
+
+                shader.path ==
+                    shader.resolvingSymlinksInPath().path,
+
+                shader.pathExtension.lowercased() ==
+                    "glsl" else {
+
+                throw duplicationFailure(
+
+                    "Unsupported shader dependency: \(value)"
+                )
+            }
+        }
+
+        // Reuse the full duplication validator after
+        // all supported media references are removed.
+        //
+        // This rejects missing resources, symbolic
+        // links and unfamiliar file dependencies.
+
+        return try prepareDuplicateConfiguration(
+
+            in: sanitised,
+
+            source: source,
+
+            destination: destination
+        )
+    }
+
     static func resetDuplicateMachineIdentity(
         in configuration: String
     ) -> String {
@@ -2421,6 +2701,12 @@ extension VMStorageRelocationPlan {
 
 extension VMStorageRelocationPlan {
 
+    enum DuplicationMode {
+
+        case full
+        case configurationOnly
+    }
+
     enum DuplicationCheckpoint {
 
         case journalSaved
@@ -2538,6 +2824,271 @@ extension VMStorageRelocationPlan {
         return candidate
     }
 
+    // Calculate a resource digest without loading
+    // the complete file into memory.
+
+    private static func duplicationResourceDigest(
+        _ url: URL
+    ) throws -> Data {
+
+        let handle = try FileHandle(
+            forReadingFrom: url
+        )
+
+        defer {
+            try? handle.close()
+        }
+
+        var hasher = SHA256()
+
+        while let block = try handle.read(
+            upToCount: 1024 * 1024
+        ), !block.isEmpty {
+
+            hasher.update(data: block)
+        }
+
+        return Data(hasher.finalize())
+    }
+
+    // Construct a new VM directory containing only
+    // required configuration resources.
+    //
+    // Never copy the complete source directory when
+    // creating a configuration-only duplicate.
+
+    private static func stageConfigurationOnlyDuplicate(
+        source: URL,
+        destination: URL,
+        staged: URL,
+        preparedConfiguration: String
+    ) throws {
+
+        let fm = FileManager.default
+
+        let source = source.standardizedFileURL
+
+        let destination =
+            destination.standardizedFileURL
+
+        let destinationShaders = destination
+            .appendingPathComponent(
+                "shaders",
+                isDirectory: true
+            )
+
+        let shaderKeys = try NSRegularExpression(
+            pattern: #"^(?:video_gl_shader|shader[0-9]+)$"#
+        )
+
+        var requiredResources = Set<String>()
+
+        // Derive the required resource list from
+        // the already validated configuration.
+
+        for line in preparedConfiguration.components(
+            separatedBy: "\n"
+        ) {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            guard !trimmed.hasPrefix("#"),
+
+                !trimmed.hasPrefix(";"),
+
+                let equals = trimmed.firstIndex(
+                    of: "="
+                ) else {
+
+                continue
+            }
+
+            let key = String(
+                trimmed[..<equals]
+            )
+            .trimmingCharacters(
+                in: .whitespaces
+            )
+            .lowercased()
+
+            guard shaderKeys.firstMatch(
+
+                in: key,
+
+                range: NSRange(
+                    location: 0,
+                    length: (key as NSString).length
+                )
+
+            ) != nil else {
+
+                continue
+            }
+
+            let value = String(
+
+                trimmed[
+                    trimmed.index(after: equals)...
+                ]
+
+            ).trimmingCharacters(
+                in: .whitespaces
+            )
+
+            guard !value.isEmpty else {
+
+                continue
+            }
+
+            let resource = URL(
+
+                fileURLWithPath:
+
+                    value.hasPrefix("/")
+                        ? value
+                        : destination.path + "/" + value
+
+            ).standardizedFileURL
+
+            guard resource.path.hasPrefix(
+                    destinationShaders.path + "/"
+                ),
+
+                resource.pathExtension.lowercased()
+                    == "glsl",
+
+                !value.split(separator: "/")
+                    .contains("..") else {
+
+                throw duplicationFailure(
+                    "Unsafe configuration-only resource: \(value)"
+                )
+            }
+
+            let relativePath = String(
+
+                resource.path.dropFirst(
+                    destination.path.count + 1
+                )
+            )
+
+            requiredResources.insert(relativePath)
+        }
+
+        // Create the standard empty VM directory
+        // structure without copying any source data.
+
+        try fm.createDirectory(
+
+            at: staged,
+
+            withIntermediateDirectories: false,
+
+            attributes: [
+                .posixPermissions: 0o700
+            ]
+        )
+
+        for name in [
+
+            "disks",
+
+            "printer",
+
+            "screenshots",
+
+            "shaders"
+
+        ] {
+
+            try fm.createDirectory(
+
+                at: staged.appendingPathComponent(
+                    name,
+                    isDirectory: true
+                ),
+
+                withIntermediateDirectories: false
+            )
+        }
+
+        // Copy only shader files explicitly referenced
+        // by the prepared configuration.
+
+        for relativePath in requiredResources.sorted() {
+
+            let original = source
+                .appendingPathComponent(relativePath)
+                .standardizedFileURL
+
+            let copied = staged
+                .appendingPathComponent(relativePath)
+                .standardizedFileURL
+
+            let sourceShaders = source
+                .appendingPathComponent("shaders")
+
+            guard original.path.hasPrefix(
+                    sourceShaders.path + "/"
+                ),
+
+                original.path ==
+                    original.resolvingSymlinksInPath().path,
+
+                let attributes =
+                    try? fm.attributesOfItem(
+                        atPath: original.path
+                    ),
+
+                attributes[.type] as? FileAttributeType ==
+                    .typeRegular else {
+
+                throw duplicationFailure(
+                    "Missing or unsafe shader resource: \(relativePath)"
+                )
+            }
+
+            let originalIdentity =
+                try publicationIdentity(original)
+
+            let originalDigest =
+                try duplicationResourceDigest(original)
+
+            try fm.createDirectory(
+
+                at: copied.deletingLastPathComponent(),
+
+                withIntermediateDirectories: true
+            )
+
+            try fm.copyItem(
+
+                at: original,
+
+                to: copied
+            )
+
+            guard try duplicationResourceDigest(copied) ==
+                    originalDigest,
+
+                try duplicationResourceDigest(original) ==
+                    originalDigest,
+
+                try publicationIdentity(original) ==
+                    originalIdentity,
+
+                try publicationIdentity(copied) !=
+                    originalIdentity else {
+
+                throw duplicationFailure(
+                    "Configuration resource verification failed: \(relativePath)"
+                )
+            }
+        }
+    }
+
     static func hasPendingVMDuplication(
         recordURL: URL
     ) throws -> Bool {
@@ -2554,6 +3105,7 @@ extension VMStorageRelocationPlan {
         destination: URL,
         recordURL: URL,
         managementLab: Bool = false,
+        mode: DuplicationMode = .full,
         checkpoint: ((DuplicationCheckpoint) throws -> Void)? = nil
     ) throws -> [VM] {
 
@@ -2694,15 +3246,34 @@ extension VMStorageRelocationPlan {
             )
         }
 
-        let prepared =
-            try prepareDuplicateConfiguration(
+        let prepared: String
 
-                in: configuration,
+        switch mode {
 
-                source: source,
+        case .full:
 
-                destination: destination
-            )
+            prepared =
+                try prepareDuplicateConfiguration(
+
+                    in: configuration,
+
+                    source: source,
+
+                    destination: destination
+                )
+
+        case .configurationOnly:
+
+            prepared =
+                try prepareConfigurationOnlyDuplicate(
+
+                    in: configuration,
+
+                    source: source,
+
+                    destination: destination
+                )
+        }
 
         let updatedConfiguration =
             Data(prepared.utf8)
@@ -2758,50 +3329,71 @@ extension VMStorageRelocationPlan {
             isDirectory: true
         )
 
-        // Hash the source without loading entire
-        // virtual hard disks into memory.
+        switch mode {
 
-        let before = try storageSnapshot(source)
+        case .full:
 
-        try fm.copyItem(
+            // Hash the source without loading entire
+            // virtual hard disks into memory.
 
-            at: source,
+            let before = try storageSnapshot(source)
 
-            to: staged
-        )
+            try fm.copyItem(
 
-        let copied = try storageSnapshot(staged)
+                at: source,
 
-        let after = try storageSnapshot(source)
-
-        guard before == copied,
-
-              before == after else {
-
-            throw duplicationFailure(
-                "VM copy verification failed or the source changed."
+                to: staged
             )
-        }
 
-        // Confirm the duplicate does not share file
-        // identities with the original VM.
+            let copied = try storageSnapshot(staged)
 
-        for (relativePath, entry) in before
-            where !entry.isDirectory {
+            let after = try storageSnapshot(source)
 
-            let originalFile = source
-                .appendingPathComponent(relativePath)
+            guard before == copied,
 
-            let duplicateFile = staged
-                .appendingPathComponent(relativePath)
-
-            guard try publicationIdentity(originalFile) !=
-                    publicationIdentity(duplicateFile) else {
+                before == after else {
 
                 throw duplicationFailure(
-                    "The duplicated file is not independent: \(relativePath)"
+                    "VM copy verification failed or the source changed."
                 )
             }
+
+            // Confirm the duplicate does not share file
+            // identities with the original VM.
+
+            for (relativePath, entry) in before
+                where !entry.isDirectory {
+
+                let originalFile = source
+                    .appendingPathComponent(relativePath)
+
+                let duplicateFile = staged
+                    .appendingPathComponent(relativePath)
+
+                guard try publicationIdentity(originalFile) !=
+                        publicationIdentity(duplicateFile) else {
+
+                    throw duplicationFailure(
+                        "The duplicated file is not independent: \(relativePath)"
+                    )
+                }
+            }
+
+        case .configurationOnly:
+
+            // Construct a fresh VM directory containing
+            // only the required configuration resources.
+
+            try stageConfigurationOnlyDuplicate(
+
+                source: source,
+
+                destination: destination,
+
+                staged: staged,
+
+                preparedConfiguration: prepared
+            )
         }
 
         let stagedConfig = staged

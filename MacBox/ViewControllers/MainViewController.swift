@@ -3365,7 +3365,8 @@ class MainViewController: NSViewController {
 
     private func duplicateRegisteredVM(
         target: VMRenameTarget,
-        newName: String
+        newName: String,
+        mode: VMStorageRelocationPlan.DuplicationMode = .full
     ) throws {
 
         try ensureVMDuplicationIsAllowed(
@@ -3447,12 +3448,33 @@ class MainViewController: NSViewController {
 
         do {
 
+            let progressTitle: String
+            let progressMessage: String
+
+            switch mode {
+
+            case .full:
+
+                progressTitle =
+                    "Duplicating Virtual Machine"
+
+                progressMessage =
+                    "Copying and verifying virtual machine files…"
+
+            case .configurationOnly:
+
+                progressTitle =
+                    "Duplicating VM Configuration"
+
+                progressMessage =
+                    "Preparing configuration and required resources…"
+            }
+
             let candidate = try performStorageWork(
 
-                title: "Duplicating Virtual Machine",
+                title: progressTitle,
 
-                message:
-                    "Copying and verifying virtual machine files…"
+                message: progressMessage
 
             ) {
 
@@ -3471,7 +3493,9 @@ class MainViewController: NSViewController {
 
                         recordURL: recordURL,
 
-                        managementLab: managementLab
+                        managementLab: managementLab,
+
+                        mode: mode
                     )
             }
 
@@ -3611,9 +3635,9 @@ class MainViewController: NSViewController {
 
             alert.informativeText = """
 
-            Create an independent copy of \(target.name ?? "this virtual machine"), including its configuration and virtual hard disks.
+            Create a new virtual machine based on \(target.name ?? "this virtual machine").
 
-            The original virtual machine will remain unchanged.
+            Choose whether to copy the entire virtual machine or only its hardware configuration. The original virtual machine will remain unchanged.
             """
 
             let nameField = NSTextField(
@@ -3654,7 +3678,162 @@ class MainViewController: NSViewController {
                     comment: ""
                 )
 
-            alert.accessoryView = nameField
+            // Construct the duplication dialogue accessory
+            // without requiring storyboard changes.
+
+            let accessory = NSView(
+
+                frame: NSRect(
+
+                    x: 0,
+
+                    y: 0,
+
+                    width: 360,
+
+                    height: 166
+                )
+            )
+
+            let nameLabel = NSTextField(
+
+                labelWithString: NSLocalizedString(
+
+                    "New virtual machine name",
+
+                    comment: ""
+                )
+            )
+
+            nameLabel.frame = NSRect(
+
+                x: 0,
+
+                y: 146,
+
+                width: 360,
+
+                height: 18
+            )
+
+            nameLabel.font =
+                .systemFont(ofSize: 12, weight: .medium)
+
+            nameField.frame = NSRect(
+
+                x: 0,
+
+                y: 116,
+
+                width: 360,
+
+                height: 24
+            )
+
+            let modeLabel = NSTextField(
+
+                labelWithString: NSLocalizedString(
+
+                    "Duplication mode",
+
+                    comment: ""
+                )
+            )
+
+            modeLabel.frame = NSRect(
+
+                x: 0,
+
+                y: 90,
+
+                width: 360,
+
+                height: 18
+            )
+
+            modeLabel.font =
+                .systemFont(ofSize: 12, weight: .medium)
+
+            let modeControl = NSSegmentedControl(
+
+                labels: [
+
+                    NSLocalizedString(
+
+                        "Full duplicate",
+
+                        comment: ""
+                    ),
+
+                    NSLocalizedString(
+
+                        "Configuration only",
+
+                        comment: ""
+                    )
+                ],
+
+                trackingMode: .selectOne,
+
+                target: nil,
+
+                action: nil
+            )
+
+            modeControl.frame = NSRect(
+
+                x: 0,
+
+                y: 60,
+
+                width: 360,
+
+                height: 24
+            )
+
+            // Preserve the existing duplication behaviour
+            // unless the user selects Configuration only.
+
+            modeControl.selectedSegment = 0
+
+            let modeDescription = NSTextField(
+
+                wrappingLabelWithString: NSLocalizedString(
+
+                    "Full duplicate copies VM files and disks. Configuration only copies hardware settings and required shader files without attached media.",
+
+                    comment: ""
+                )
+            )
+
+            modeDescription.frame = NSRect(
+
+                x: 0,
+
+                y: 0,
+
+                width: 360,
+
+                height: 48
+            )
+
+            modeDescription.font =
+                .systemFont(ofSize: 11)
+
+            modeDescription.textColor =
+                .secondaryLabelColor
+
+            accessory.addSubview(nameLabel)
+
+            accessory.addSubview(nameField)
+
+            accessory.addSubview(modeLabel)
+
+            accessory.addSubview(modeControl)
+
+            accessory.addSubview(modeDescription)
+
+            alert.accessoryView = accessory
 
             alert.addButton(
 
@@ -3721,11 +3900,21 @@ class MainViewController: NSViewController {
                 )
             }
 
+            let mode: VMStorageRelocationPlan.DuplicationMode =
+
+                modeControl.selectedSegment == 1
+
+                    ? .configurationOnly
+
+                    : .full
+
             try duplicateRegisteredVM(
 
                 target: target,
 
-                newName: newName
+                newName: newName,
+
+                mode: mode
             )
 
             vmsTableView.reloadData()
