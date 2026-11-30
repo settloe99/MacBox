@@ -568,13 +568,553 @@ extension VMStorageRelocationPlan {
     // Unlike a library relocation, the source and destination
     // share the same parent directory.
 
+    // MARK: - VM duplication configuration preparation
+
+    private static func duplicationFailure(
+        _ message: String
+    ) -> NSError {
+
+        NSError(
+            domain: "MacBox.VMDuplication",
+            code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey: message
+            ]
+        )
+    }
+
+    // Remove inherited emulator identity settings.
+    //
+    // Keep the remaining configuration intact so that
+    // the emulator can initialise the duplicate normally.
+
+    static func resetDuplicateMachineIdentity(
+        in configuration: String
+    ) -> String {
+
+        var section = ""
+
+        let lines = configuration.components(
+            separatedBy: "\n"
+        )
+
+        var retained: [String] = []
+
+        for line in lines {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            if trimmed.hasPrefix("["),
+            trimmed.hasSuffix("]") {
+
+                section = String(
+                    trimmed.dropFirst().dropLast()
+                ).trimmingCharacters(
+                    in: .whitespaces
+                ).lowercased()
+
+                retained.append(line)
+
+                continue
+            }
+
+            if !trimmed.hasPrefix("#"),
+
+            !trimmed.hasPrefix(";"),
+
+            let equals = trimmed.firstIndex(of: "=") {
+
+                let key = String(
+                    trimmed[..<equals]
+                ).trimmingCharacters(
+                    in: .whitespaces
+                ).lowercased()
+
+                // The copied machine must not inherit
+                // the original emulator UUID.
+
+                if section == "general",
+                key == "uuid" {
+
+                    continue
+                }
+
+                // Network devices store their MAC
+                // addresses in device-specific sections.
+
+                if key == "mac" {
+
+                    continue
+                }
+            }
+
+            retained.append(line)
+        }
+
+        return retained.joined(separator: "\n")
+    }
+
+    // Validate media formats that may depend on other files.
+
+    private static func validateIndependentDuplicateMedia(
+        key: String,
+        target: URL
+    ) throws {
+
+        let ext = target.pathExtension.lowercased()
+
+        if key.hasPrefix("cdrom_") {
+
+            guard ext == "iso" else {
+
+                throw duplicationFailure(
+                    "Only self-contained ISO optical images " +
+                    "are supported during duplication: \(target.path)"
+                )
+            }
+
+            return
+        }
+
+        guard key.hasPrefix("hdd_") else {
+
+            return
+        }
+
+        let supportedExtensions = [
+            "hdd", "ima", "img", "raw",
+            "hdi", "hdx", "vhd"
+        ]
+
+        guard supportedExtensions.contains(ext) else {
+
+            throw duplicationFailure(
+                "Unsupported hard disk image format: \(target.path)"
+            )
+        }
+
+        let handle = try FileHandle(
+            forReadingFrom: target
+        )
+
+        defer {
+            try? handle.close()
+        }
+
+        let size = try handle.seekToEnd()
+
+        try handle.seek(toOffset: 0)
+
+        let header = try handle.read(
+            upToCount: 512
+        ) ?? Data()
+
+        let cookie = Data("conectix".utf8)
+
+        var footer = Data()
+
+        if size >= 512 {
+
+            try handle.seek(
+                toOffset: size - 512
+            )
+
+            footer = try handle.read(
+                upToCount: 512
+            ) ?? Data()
+        }
+
+        let headerIsVHD =
+            header.starts(with: cookie)
+
+        let footerIsVHD =
+            footer.starts(with: cookie)
+
+        // Detect VHD images even if the filename
+        // uses a different extension.
+
+        if ext == "vhd" ||
+            headerIsVHD ||
+            footerIsVHD {
+
+            guard footer.count == 512,
+
+                footerIsVHD else {
+
+                throw duplicationFailure(
+                    "Invalid or unsupported VHD footer: \(target.path)"
+                )
+            }
+
+            func diskType(_ data: Data) -> UInt32 {
+
+                let bytes = Array(data)
+
+                return
+                    (UInt32(bytes[60]) << 24) |
+                    (UInt32(bytes[61]) << 16) |
+                    (UInt32(bytes[62]) << 8) |
+                    UInt32(bytes[63])
+            }
+
+            let type = diskType(footer)
+
+            // VHD disk types:
+            // 2 = Fixed
+            // 3 = Dynamic
+            // 4 = Differencing
+
+            guard type == 2 || type == 3 else {
+
+                throw duplicationFailure(
+                    "Differencing or unsupported VHD images " +
+                    "cannot be duplicated safely: \(target.path)"
+                )
+            }
+
+            if type == 3 {
+
+                guard header.count == 512,
+
+                    headerIsVHD,
+
+                    diskType(header) == type else {
+
+                    throw duplicationFailure(
+                        "Inconsistent dynamic VHD metadata: \(target.path)"
+                    )
+                }
+            }
+
+            return
+        }
+
+        // Reject the legacy 511-byte VHD footer
+        // rather than mistake it for a raw image.
+
+        if size >= 511 {
+
+            try handle.seek(
+                toOffset: size - 511
+            )
+
+            let legacyFooter = try handle.read(
+                upToCount: 511
+            ) ?? Data()
+
+            if legacyFooter.starts(with: cookie) {
+
+                throw duplicationFailure(
+                    "Legacy VHD footer is unsupported: \(target.path)"
+                )
+            }
+        }
+    }
+
+        // Prepare a complete duplicate's configuration.
+        //
+        // This function is read-only. It does not copy,
+        // rename or modify any existing files.
+
+        static func prepareDuplicateConfiguration(
+            in configuration: String,
+            source: URL,
+            destination: URL
+        ) throws -> String {
+
+            let fm = FileManager.default
+
+            let source = source.standardizedFileURL
+
+            let destination = destination.standardizedFileURL
+
+            try requireDirectory(source)
+
+            guard source.deletingLastPathComponent().path ==
+                    destination.deletingLastPathComponent().path,
+
+                source.path.caseInsensitiveCompare(
+                    destination.path
+                ) != .orderedSame else {
+
+                throw duplicationFailure(
+                    "Invalid VM duplication paths."
+                )
+            }
+
+            let mediaKeys = try NSRegularExpression(
+
+                pattern: #"^(?:hdd_[0-9]+_fn|fdd_[0-9]+_fn|cdrom_[0-9]+_image_path|(?:fdd|cdrom)_[0-9]+_image_history_[0-9]+|(?:zip|mo)_[0-9]+_(?:fn|image_path|image_history_[0-9]+)|video_gl_shader|shader[0-9]+)$"#,
+
+                options: [.caseInsensitive]
+            )
+
+            let assignments = try NSRegularExpression(
+
+                pattern: #"(?m)^[ \t]*([^#;\[=\r\n][^=\r\n]*?)[ \t]*=[ \t]*([^\r\n]*)"#,
+
+                options: []
+            )
+
+            let original = configuration as NSString
+
+            let matches = assignments.matches(
+
+                in: configuration,
+
+                range: NSRange(
+                    location: 0,
+                    length: original.length
+                )
+            )
+
+            // Validate media references before rewriting
+            // any configuration values.
+
+            for match in matches {
+
+                let key = original.substring(
+
+                    with: match.range(at: 1)
+
+                ).trimmingCharacters(
+                    in: .whitespaces
+                ).lowercased()
+
+                var value = original.substring(
+
+                    with: match.range(at: 2)
+
+                ).trimmingCharacters(
+                    in: .whitespaces
+                )
+
+                guard !value.isEmpty else {
+                    continue
+                }
+
+                let recognised =
+                    mediaKeys.firstMatch(
+
+                        in: key,
+
+                        range: NSRange(
+
+                            location: 0,
+
+                            length: (key as NSString).length
+                        )
+                    ) != nil
+
+                if !recognised {
+
+                    // Do not silently retain unfamiliar
+                    // file or directory references.
+
+                    let pathLike =
+
+                        value.contains("/") ||
+
+                        value.contains("\\") ||
+
+                        value.hasPrefix("~") ||
+
+                        key.hasSuffix("_path") ||
+
+                        key.hasSuffix("_file") ||
+
+                        key.hasSuffix("_fn") ||
+
+                        key.hasSuffix("_filename") ||
+
+                        key == "filename" ||
+
+                        [
+                            "img", "ima", "vhd", "vhdx",
+                            "vmdk", "qcow", "qcow2",
+                            "raw", "hdi", "iso", "chd",
+                            "bin", "cue", "nvr"
+                        ].contains(
+                            (value as NSString)
+                                .pathExtension.lowercased()
+                        )
+
+                    if pathLike {
+
+                        throw duplicationFailure(
+
+                            "Unsupported file reference in \(key): \(value)"
+                        )
+                    }
+
+                    continue
+                }
+
+                // Preserve write-protection prefixes during
+                // rewriting, but inspect the underlying path.
+
+                if value.hasPrefix("wp://") {
+
+                    value = String(
+                        value.dropFirst(5)
+                    )
+                }
+
+                // These references require additional
+                // interpretation that cannot safely be
+                // assumed during duplication.
+
+                guard !value.isEmpty,
+
+                    !value.hasPrefix("<exe_path>/"),
+
+                    !value.contains("://"),
+
+                    !value.contains("\\"),
+
+                    !value.hasPrefix("~"),
+
+                    !value.hasPrefix("\""),
+
+                    !value.hasSuffix("\""),
+
+                    value.range(
+
+                        of: #"^[A-Za-z]:"#,
+
+                        options: .regularExpression
+
+                    ) == nil else {
+
+                    throw duplicationFailure(
+
+                        "Unsupported media reference in \(key): \(value)"
+                    )
+                }
+
+                let absolute = value.hasPrefix("/")
+
+                let target = URL(
+
+                    fileURLWithPath: absolute
+
+                        ? value
+
+                        : source.path + "/" + value
+
+                ).standardizedFileURL
+
+                let resolved =
+                    target.resolvingSymlinksInPath()
+
+                guard target.path == resolved.path else {
+
+                    throw duplicationFailure(
+
+                        "Symbolic link or ambiguous media reference in \(key): \(value)"
+                    )
+                }
+
+                // Never create a duplicate that attaches
+                // itself to an unexpected destination file.
+
+                guard !contains(destination, target) else {
+
+                    throw duplicationFailure(
+
+                        "A media reference already points into the proposed duplicate directory."
+                    )
+                }
+
+                let internalMedia = contains(
+                    source,
+                    target
+                )
+
+                if !internalMedia {
+
+                    // Only allow established read-only
+                    // external CD-ROM ISO references.
+                    //
+                    // External hard disks, floppies,
+                    // removable disks and unfamiliar
+                    // media formats are not shared.
+
+                    let readOnlyISO =
+
+                        key.range(
+
+                            of: #"^cdrom_[0-9]+_(?:image_path|image_history_[0-9]+)$"#,
+
+                            options: .regularExpression
+
+                        ) != nil
+
+                        && target.pathExtension.lowercased()
+                            == "iso"
+
+                    guard readOnlyISO else {
+
+                        throw duplicationFailure(
+
+                            "External media cannot safely be shared by the duplicate: \(key) = \(value)"
+                        )
+                    }
+                }
+
+                // Do not duplicate references to missing
+                // media, devices or special files.
+
+                guard let attributes =
+                    try? fm.attributesOfItem(
+                        atPath: target.path
+                    ),
+
+                attributes[.type] as? FileAttributeType ==
+                    .typeRegular else {
+
+                throw duplicationFailure(
+
+                    "Missing or unsupported media file: \(target.path)"
+                )
+            }
+
+            try validateIndependentDuplicateMedia(
+
+                key: key,
+
+                target: target
+            )
+        }
+
+        // Reuse the path rewriting implementation
+        // already accepted during Priority 4.3.
+
+        let rewritten =
+            try rewriteFolderRenameReferences(
+
+                in: configuration,
+
+                originalVM: source,
+
+                source: source,
+
+                destination: destination
+            )
+
+        return resetDuplicateMachineIdentity(
+            in: rewritten
+        )
+    }
+
     static func rewriteFolderRenameReferences(
         in configuration: String,
         originalVM: URL,
         source: URL,
         destination: URL
     ) throws -> String {
-
         func fail(_ message: String) -> NSError {
 
             NSError(
@@ -1872,6 +2412,851 @@ extension VMStorageRelocationPlan {
         }
 
         try fm.removeItem(at: recordURL)
+
+        return true
+    }
+}
+
+// MARK: - VM duplication transactions
+
+extension VMStorageRelocationPlan {
+
+    enum DuplicationCheckpoint {
+
+        case journalSaved
+        case directoryPublished
+        case registrationSaved
+    }
+
+    private struct DuplicationJournal: Codable {
+
+        let format: Int
+
+        let library: String
+
+        let source: String
+
+        let destination: String
+
+        let workspace: String
+
+        let workspaceIdentity: PublicationIdentity
+
+        let stagedIdentity: PublicationIdentity
+
+        let originalRegistry: Data
+
+        let updatedRegistry: Data
+
+        let updatedConfiguration: Data
+    }
+
+    private static func duplicateCandidate(
+        vms: [VM],
+        row: Int,
+        newName: String,
+        source: URL,
+        destination: URL
+    ) throws -> [VM] {
+
+        guard vms.indices.contains(row),
+
+              let path = vms[row].path,
+
+              path.hasPrefix("/"),
+
+              URL(
+                fileURLWithPath: path
+              ).standardizedFileURL.path ==
+                source.path else {
+
+            throw duplicationFailure(
+                "The source virtual machine is no longer available."
+            )
+        }
+
+        guard !newName.isEmpty,
+
+              newName == newName.trimmingCharacters(
+                in: .whitespacesAndNewlines
+              ),
+
+              newName.count <= 32,
+
+              !newName.unicodeScalars.contains(where: {
+
+                  CharacterSet.controlCharacters
+                      .contains($0)
+
+              }) else {
+
+            throw duplicationFailure(
+                "Enter a valid virtual machine name of up to 32 characters."
+            )
+        }
+
+        guard !vms.contains(where: {
+
+            ($0.name ?? "")
+                .precomposedStringWithCanonicalMapping
+                .caseInsensitiveCompare(
+                    newName.precomposedStringWithCanonicalMapping
+                ) == .orderedSame
+
+        }) else {
+
+            throw duplicationFailure(
+                "A virtual machine with this name already exists."
+            )
+        }
+
+        // Reuse the existing registered-path
+        // overlap and uniqueness checks.
+
+        _ = try folderRenameCandidate(
+
+            vms: vms,
+
+            source: source,
+
+            destination: destination
+        )
+
+        // VM is a value type. Preserve every
+        // existing property, including fullScreen.
+
+        var duplicate = vms[row]
+
+        duplicate.name = newName
+
+        duplicate.path = destination.path
+
+        var candidate = vms
+
+        candidate.append(duplicate)
+
+        return candidate
+    }
+
+    static func hasPendingVMDuplication(
+        recordURL: URL
+    ) throws -> Bool {
+
+        try identityIfPresent(recordURL) != nil
+    }
+
+    @discardableResult
+    static func duplicateVMDirectory(
+        library: URL,
+        vms: [VM],
+        row: Int,
+        newName: String,
+        destination: URL,
+        recordURL: URL,
+        managementLab: Bool = false,
+        checkpoint: ((DuplicationCheckpoint) throws -> Void)? = nil
+    ) throws -> [VM] {
+
+        let fm = FileManager.default
+
+        let library = library.standardizedFileURL
+
+        let destination =
+            destination.standardizedFileURL
+
+        try requireDirectory(
+            recordURL.deletingLastPathComponent()
+        )
+
+        guard try !hasPendingVMDuplication(
+            recordURL: recordURL
+        ) else {
+
+            throw duplicationFailure(
+                "An interrupted VM duplication requires recovery."
+            )
+        }
+
+        guard vms.indices.contains(row),
+
+              let registeredPath = vms[row].path,
+
+              registeredPath.hasPrefix("/") else {
+
+            throw duplicationFailure(
+                "The selected virtual machine is unavailable."
+            )
+        }
+
+        let source = URL(
+
+            fileURLWithPath: registeredPath,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        try validateFolderRenamePaths(
+
+            library: library,
+
+            source: source,
+
+            destination: destination,
+
+            managementLab: managementLab
+        )
+
+        let parent =
+            source.deletingLastPathComponent()
+
+        let existingNames = try fm.contentsOfDirectory(
+            atPath: parent.path
+        )
+
+        guard !existingNames.contains(where: {
+
+            $0.precomposedStringWithCanonicalMapping
+                .caseInsensitiveCompare(
+
+                    destination.lastPathComponent
+                        .precomposedStringWithCanonicalMapping
+
+                ) == .orderedSame
+
+        }),
+
+        try identityIfPresent(destination) == nil else {
+
+            throw duplicationFailure(
+                "The duplicate destination already exists."
+            )
+        }
+
+        let candidate = try duplicateCandidate(
+
+            vms: vms,
+
+            row: row,
+
+            newName: newName,
+
+            source: source,
+
+            destination: destination
+        )
+
+        let registryURL = library
+            .appendingPathComponent("Config")
+
+        let originalRegistry =
+            try readFolderRenameFile(registryURL)
+
+        let savedVMs = try JSONDecoder().decode(
+
+            [VM].self,
+
+            from: originalRegistry
+        )
+
+        guard try encodeVMRegistry(savedVMs) ==
+                encodeVMRegistry(vms) else {
+
+            throw duplicationFailure(
+                "The saved registry differs from the current VM list."
+            )
+        }
+
+        let updatedRegistry =
+            try encodeVMRegistry(candidate)
+
+        try inspectFolderRenameTree(source)
+
+        let sourceIdentity =
+            try publicationIdentity(source)
+
+        let sourceConfig = source
+            .appendingPathComponent("86box.cfg")
+
+        let originalConfiguration =
+            try readFolderRenameFile(sourceConfig)
+
+        guard let configuration = String(
+
+            data: originalConfiguration,
+
+            encoding: .utf8
+
+        ) else {
+
+            throw duplicationFailure(
+                "The source configuration is not valid UTF-8."
+            )
+        }
+
+        let prepared =
+            try prepareDuplicateConfiguration(
+
+                in: configuration,
+
+                source: source,
+
+                destination: destination
+            )
+
+        let updatedConfiguration =
+            Data(prepared.utf8)
+
+        // Create a private workspace on the same
+        // filesystem as the destination.
+
+        let workspace = parent.appendingPathComponent(
+
+            ".MacBox-Duplicate-\(UUID().uuidString)",
+
+            isDirectory: true
+        )
+
+        try fm.createDirectory(
+
+            at: workspace,
+
+            withIntermediateDirectories: false,
+
+            attributes: [
+                .posixPermissions: 0o700
+            ]
+        )
+
+        let workspaceIdentity =
+            try publicationIdentity(workspace)
+
+        var journalPublished = false
+
+        defer {
+
+            // Before journal publication, only our
+            // private workspace can contain partial data.
+
+            if !journalPublished,
+
+               let identity =
+                    try? publicationIdentity(workspace),
+
+               identity == workspaceIdentity {
+
+                try? fm.removeItem(
+                    at: workspace
+                )
+            }
+        }
+
+        let staged = workspace.appendingPathComponent(
+
+            "VM",
+
+            isDirectory: true
+        )
+
+        // Hash the source without loading entire
+        // virtual hard disks into memory.
+
+        let before = try storageSnapshot(source)
+
+        try fm.copyItem(
+
+            at: source,
+
+            to: staged
+        )
+
+        let copied = try storageSnapshot(staged)
+
+        let after = try storageSnapshot(source)
+
+        guard before == copied,
+
+              before == after else {
+
+            throw duplicationFailure(
+                "VM copy verification failed or the source changed."
+            )
+        }
+
+        // Confirm the duplicate does not share file
+        // identities with the original VM.
+
+        for (relativePath, entry) in before
+            where !entry.isDirectory {
+
+            let originalFile = source
+                .appendingPathComponent(relativePath)
+
+            let duplicateFile = staged
+                .appendingPathComponent(relativePath)
+
+            guard try publicationIdentity(originalFile) !=
+                    publicationIdentity(duplicateFile) else {
+
+                throw duplicationFailure(
+                    "The duplicated file is not independent: \(relativePath)"
+                )
+            }
+        }
+
+        let stagedConfig = staged
+            .appendingPathComponent("86box.cfg")
+
+        // Only modify the verified staging copy.
+
+        try updatedConfiguration.write(
+
+            to: stagedConfig,
+
+            options: .atomic
+        )
+
+        guard try readFolderRenameFile(stagedConfig) ==
+                updatedConfiguration else {
+
+            throw duplicationFailure(
+                "The prepared duplicate configuration could not be verified."
+            )
+        }
+
+        let stagedIdentity =
+            try publicationIdentity(staged)
+
+        // Verify the source and registry again
+        // before publication.
+
+        guard try publicationIdentity(source) ==
+                sourceIdentity,
+
+              try readFolderRenameFile(sourceConfig) ==
+                originalConfiguration,
+
+              try readFolderRenameFile(registryURL) ==
+                originalRegistry,
+
+              try identityIfPresent(destination) == nil else {
+
+            throw duplicationFailure(
+                "The VM or registry changed during duplication."
+            )
+        }
+
+        let journal = DuplicationJournal(
+
+            format: 1,
+
+            library: library.path,
+
+            source: source.path,
+
+            destination: destination.path,
+
+            workspace: workspace.path,
+
+            workspaceIdentity: workspaceIdentity,
+
+            stagedIdentity: stagedIdentity,
+
+            originalRegistry: originalRegistry,
+
+            updatedRegistry: updatedRegistry,
+
+            updatedConfiguration: updatedConfiguration
+        )
+
+        let temporaryRecord = recordURL
+
+            .deletingLastPathComponent()
+
+            .appendingPathComponent(
+                ".MacBox-Duplication-\(UUID().uuidString)"
+            )
+
+        try JSONEncoder().encode(journal).write(
+
+            to: temporaryRecord,
+
+            options: .withoutOverwriting
+        )
+
+        defer {
+
+            try? fm.removeItem(
+                at: temporaryRecord
+            )
+        }
+
+        try fm.setAttributes(
+
+            [.posixPermissions: 0o600],
+
+            ofItemAtPath: temporaryRecord.path
+        )
+
+        try exclusiveRename(
+
+            from: temporaryRecord,
+
+            to: recordURL
+        )
+
+        journalPublished = true
+
+        try checkpoint?(.journalSaved)
+
+        // Publish the fully verified duplicate.
+        // Never overwrite an existing destination.
+
+        try exclusiveRename(
+
+            from: staged,
+
+            to: destination
+        )
+
+        try checkpoint?(.directoryPublished)
+
+        guard try publicationIdentity(destination) ==
+                stagedIdentity,
+
+              try readFolderRenameFile(
+
+                destination.appendingPathComponent(
+                    "86box.cfg"
+                )
+
+              ) == updatedConfiguration,
+
+              try readFolderRenameFile(registryURL) ==
+                originalRegistry else {
+
+            throw duplicationFailure(
+                "The published duplicate could not be verified."
+            )
+        }
+
+        // Atomic registry persistence is the
+        // duplication transaction's commit point.
+
+        try updatedRegistry.write(
+
+            to: registryURL,
+
+            options: .atomic
+        )
+
+        try checkpoint?(.registrationSaved)
+
+        guard try readFolderRenameFile(registryURL) ==
+                updatedRegistry else {
+
+            throw duplicationFailure(
+                "The duplicate registration could not be verified."
+            )
+        }
+
+        try fm.removeItem(at: recordURL)
+
+        // Remove the workspace only if empty.
+
+        _ = workspace.path.withCString {
+
+            Darwin.rmdir($0)
+        }
+
+        return candidate
+    }
+
+    // Recover interrupted duplication without
+    // modifying or removing the original VM.
+
+    @discardableResult
+    static func recoverVMDuplication(
+        library: URL,
+        recordURL: URL,
+        managementLab: Bool = false
+    ) throws -> Bool {
+
+        let fm = FileManager.default
+
+        guard try hasPendingVMDuplication(
+            recordURL: recordURL
+        ) else {
+
+            return false
+        }
+
+        let library = library.standardizedFileURL
+
+        let journal = try JSONDecoder().decode(
+
+            DuplicationJournal.self,
+
+            from: readFolderRenameFile(recordURL)
+        )
+
+        guard journal.format == 1,
+
+              journal.library == library.path,
+
+              journal.source.hasPrefix("/"),
+
+              journal.destination.hasPrefix("/"),
+
+              journal.workspace.hasPrefix("/") else {
+
+            throw duplicationFailure(
+                "The duplication recovery journal is inconsistent."
+            )
+        }
+
+        let source = URL(
+
+            fileURLWithPath: journal.source,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        let destination = URL(
+
+            fileURLWithPath: journal.destination,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        let workspace = URL(
+
+            fileURLWithPath: journal.workspace,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        guard source.path == journal.source,
+
+              destination.path == journal.destination,
+
+              workspace.path == journal.workspace else {
+
+            throw duplicationFailure(
+                "Invalid duplication recovery paths."
+            )
+        }
+
+        try validateFolderRenamePaths(
+
+            library: library,
+
+            source: source,
+
+            destination: destination,
+
+            managementLab: managementLab
+        )
+
+        let prefix = ".MacBox-Duplicate-"
+
+        let workspaceName =
+            workspace.lastPathComponent
+
+        guard workspace.deletingLastPathComponent().path ==
+                source.deletingLastPathComponent().path,
+
+              workspaceName.hasPrefix(prefix),
+
+              UUID(
+                uuidString: String(
+                    workspaceName.dropFirst(prefix.count)
+                )
+              ) != nil else {
+
+            throw duplicationFailure(
+                "The duplication workspace is invalid."
+            )
+        }
+
+        try requireDirectory(workspace)
+
+        guard try publicationIdentity(workspace) ==
+                journal.workspaceIdentity else {
+
+            throw duplicationFailure(
+                "The duplication workspace identity changed."
+            )
+        }
+
+        let originalVMs = try JSONDecoder().decode(
+
+            [VM].self,
+
+            from: journal.originalRegistry
+        )
+
+        let updatedVMs = try JSONDecoder().decode(
+
+            [VM].self,
+
+            from: journal.updatedRegistry
+        )
+
+        guard let row = originalVMs.firstIndex(where: {
+
+                  $0.path == source.path
+
+              }),
+
+              let duplicate = updatedVMs.last,
+
+              let duplicateName = duplicate.name,
+
+              updatedVMs.count ==
+                originalVMs.count + 1 else {
+
+            throw duplicationFailure(
+                "The recovery registry is invalid."
+            )
+        }
+
+        let expectedVMs = try duplicateCandidate(
+
+            vms: originalVMs,
+
+            row: row,
+
+            newName: duplicateName,
+
+            source: source,
+
+            destination: destination
+        )
+
+        guard try encodeVMRegistry(expectedVMs) ==
+                journal.updatedRegistry else {
+
+            throw duplicationFailure(
+                "Unexpected VM registration changes in the journal."
+            )
+        }
+
+        let registryURL = library
+            .appendingPathComponent("Config")
+
+        let currentRegistry =
+            try readFolderRenameFile(registryURL)
+
+        let staged = workspace.appendingPathComponent(
+
+            "VM",
+
+            isDirectory: true
+        )
+
+        let stagedIdentity =
+            try identityIfPresent(staged)
+
+        let destinationIdentity =
+            try identityIfPresent(destination)
+
+        if currentRegistry == journal.updatedRegistry {
+
+            // Registration was committed. Retain
+            // the verified published duplicate.
+
+            guard stagedIdentity == nil,
+
+                  destinationIdentity ==
+                    journal.stagedIdentity else {
+
+                throw duplicationFailure(
+                    "The committed duplicate cannot be identified safely."
+                )
+            }
+
+            try requireDirectory(destination)
+
+            guard try readFolderRenameFile(
+
+                destination.appendingPathComponent(
+                    "86box.cfg"
+                )
+
+            ) == journal.updatedConfiguration else {
+
+                throw duplicationFailure(
+                    "The committed duplicate configuration changed."
+                )
+            }
+
+            try fm.removeItem(at: recordURL)
+
+            _ = workspace.path.withCString {
+
+                Darwin.rmdir($0)
+            }
+
+            NSLog(
+                "MacBox: Completed interrupted VM duplication."
+            )
+
+        } else if currentRegistry ==
+                    journal.originalRegistry {
+
+            // Registration was not committed.
+            // Withdraw the published copy if necessary.
+
+            if stagedIdentity == journal.stagedIdentity,
+
+               destinationIdentity != journal.stagedIdentity {
+
+                try requireDirectory(staged)
+
+            } else if stagedIdentity == nil,
+
+                      destinationIdentity ==
+                        journal.stagedIdentity {
+
+                try requireDirectory(destination)
+
+                try exclusiveRename(
+
+                    from: destination,
+
+                    to: staged
+                )
+
+            } else {
+
+                throw duplicationFailure(
+                    "The uncommitted duplicate cannot be identified safely."
+                )
+            }
+
+            // Keep uncommitted copies in the private
+            // workspace rather than automatically
+            // deleting potentially recoverable data.
+
+            try fm.removeItem(at: recordURL)
+
+            NSLog(
+
+                "MacBox: Rolled back interrupted VM duplication. Retained copy: %@",
+
+                staged.path
+            )
+
+        } else {
+
+            throw duplicationFailure(
+                "The VM registry changed independently of the interrupted duplication."
+            )
+        }
 
         return true
     }

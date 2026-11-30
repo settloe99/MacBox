@@ -1791,8 +1791,13 @@ class MainViewController: NSViewController {
     }
 
     private func performStorageWork<Value>(
+
+        title: String = "Relocating VM storage",
+
         message: String,
+
         work: @escaping () throws -> Value
+
     ) throws -> Value {
 
         precondition(Thread.isMainThread)
@@ -1811,7 +1816,7 @@ class MainViewController: NSViewController {
             defer: false
         )
 
-        panel.title = "Relocating VM storage"
+        panel.title = title
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
 
@@ -3272,44 +3277,482 @@ class MainViewController: NSViewController {
         }
     }
 
-    // Copy the selected VM
-    private func copyVM(row: Int) {
-        let vmPathURL = URL(fileURLWithPath: vmList[row].path ?? "")
+    // MARK: - Virtual machine duplication
 
-        // VM copy path
-        var vmCopyPathURL = URL(string: "")
-        let copyString: String = "(Copy)"
+    private func ensureVMDuplicationIsAllowed(
+        target: VMRenameTarget
+    ) throws {
 
-        if #available(macOS 13.0, *) {
-            vmCopyPathURL = homeDirURL.appending(component: vmPathURL.lastPathComponent + copyString)
-        } else {
-            // Fallback on earlier versions
-            vmCopyPathURL = homeDirURL.appendingPathComponent(vmPathURL.lastPathComponent + copyString)
+        #if DEBUG || MACBOX_STORAGE_UI_TEST
+
+        throw vmManagementFailure(
+            "VM duplication is unavailable in this test configuration."
+        )
+
+        #else
+
+        guard !storageRelocationInProgress,
+
+            !storageRecoveryRequired,
+
+            !vmFolderRecoveryRequired else {
+
+            throw vmManagementFailure(
+                "Complete the current storage operation before duplicating a virtual machine."
+            )
         }
 
-        if vmCopyPathURL != nil {
-            // Check if path was used before
-            if fileManager.fileExists(atPath: vmCopyPathURL?.path ?? "") {
-                vmCopyPathURL = homeDirURL.appendingPathComponent(UUID().uuidString)
+        guard !hasActiveComponentInstallation else {
+
+            throw vmManagementFailure(
+                "Complete the current component installation before duplicating a virtual machine."
+            )
+        }
+
+        try ensureStorageRelocationIsIdle()
+
+        let current = try vmRenameTarget(
+            row: target.row
+        )
+
+        guard current.path == target.path,
+
+            current.name == target.name,
+
+            target.path.hasPrefix("/") else {
+
+            throw vmManagementFailure(
+                "The virtual machine changed while the duplication dialogue was open."
+            )
+        }
+
+        let source = URL(
+
+            fileURLWithPath: target.path,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        #if MACBOX_RELEASE_TEST
+
+        guard isSafeReleaseTestVMDirectory(source),
+
+            source.deletingLastPathComponent()
+                .standardizedFileURL.path ==
+                releaseTestVMManagementLab.path else {
+
+            throw vmManagementFailure(
+                "Only disposable VMs inside VM-Management-Lab can be duplicated in Release-Test."
+            )
+        }
+
+        #else
+
+        guard source.deletingLastPathComponent()
+                .standardizedFileURL.path ==
+                homeDirURL.standardizedFileURL.path else {
+
+            throw vmManagementFailure(
+                "Only VM folders directly inside the configured MacBox storage directory can be duplicated."
+            )
+        }
+
+        #endif
+
+        #endif
+    }
+
+    private func duplicateRegisteredVM(
+        target: VMRenameTarget,
+        newName: String
+    ) throws {
+
+        try ensureVMDuplicationIsAllowed(
+            target: target
+        )
+
+        let source = URL(
+
+            fileURLWithPath: target.path,
+
+            isDirectory: true
+
+        ).standardizedFileURL
+
+        // Display names must not determine filesystem
+        // destinations. Allocate an independent folder.
+
+        let destination = source
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+
+                "VM-" + UUID().uuidString,
+
+                isDirectory: true
+            )
+
+        let recordURL =
+            try vmDuplicationRecordURL()
+
+        let renameRecordURL =
+            try vmFolderRenameRecordURL()
+
+        let renamePending =
+            try VMStorageRelocationPlan
+                .hasPendingVMFolderRename(
+
+                    recordURL: renameRecordURL
+                )
+
+        let duplicationPending =
+            try VMStorageRelocationPlan
+                .hasPendingVMDuplication(
+
+                    recordURL: recordURL
+                )
+
+        guard !renamePending,
+
+            !duplicationPending else {
+
+            vmFolderRecoveryRequired = true
+
+            storageRecoveryRequired = true
+
+            throw vmManagementFailure(
+                "An existing VM management transaction requires recovery. MacBox must close before continuing."
+            )
+        }
+
+        // Capture immutable data before starting the
+        // background worker. It must not access AppKit
+        // controls or live controller properties.
+
+        let library = homeDirURL
+
+        let originalVMs = vmList
+
+        let row = target.row
+
+        let managementLab =
+            usesVMFolderManagementLab
+
+        storageRelocationInProgress = true
+
+        defer {
+
+            storageRelocationInProgress = false
+        }
+
+        do {
+
+            let candidate = try performStorageWork(
+
+                title: "Duplicating Virtual Machine",
+
+                message:
+                    "Copying and verifying virtual machine files…"
+
+            ) {
+
+                try VMStorageRelocationPlan
+                    .duplicateVMDirectory(
+
+                        library: library,
+
+                        vms: originalVMs,
+
+                        row: row,
+
+                        newName: newName,
+
+                        destination: destination,
+
+                        recordURL: recordURL,
+
+                        managementLab: managementLab
+                    )
             }
 
-            // Copy the VM folder
-            do{
-                try fileManager.copyItem(atPath: vmPathURL.path, toPath: vmCopyPathURL?.path ?? "")
+            // The background transaction has already
+            // persisted the complete updated registry.
 
-                // Create the VM copy
-                var vm = VM()
+            vmList = candidate
 
-                // Set VM properties
-                vm.name = (vmList[row].name ?? "") + copyString
-                vm.description = vmList[row].description
-                vm.path = vmCopyPathURL?.path
-                vm.logo = vmList[row].logo
-                vm.appPath = vmList[row].appPath
-                // Add the VM
-                addVM(vm: vm)
+        } catch {
+
+            let operationError = error
+
+            do {
+
+                if try VMStorageRelocationPlan
+                    .hasPendingVMDuplication(
+
+                        recordURL: recordURL
+                    ) {
+
+                    try ensureStorageRelocationIsIdle()
+
+                    try VMStorageRelocationPlan
+                        .recoverVMDuplication(
+
+                            library: library,
+
+                            recordURL: recordURL,
+
+                            managementLab: managementLab
+                        )
+
+                    let registryURL = library
+                        .appendingPathComponent(
+                            "Config"
+                        )
+
+                    let recoveredVMs =
+                        try JSONDecoder().decode(
+
+                            [VM].self,
+
+                            from: Data(
+                                contentsOf: registryURL
+                            )
+                        )
+
+                    vmList = recoveredVMs
+
+                    // The duplicate may already have
+                    // committed before a cleanup error.
+
+                    if recoveredVMs.contains(where: {
+
+                        $0.path == destination.path &&
+                        $0.name == newName
+
+                    }) {
+
+                        NSLog(
+                            "MacBox: VM duplication completed through recovery."
+                        )
+
+                        return
+                    }
+                }
+
             } catch {
-                print("Error: \(error.localizedDescription)")
+
+                vmFolderRecoveryRequired = true
+
+                storageRecoveryRequired = true
+
+                throw vmManagementFailure(
+
+                    "Automatic VM duplication recovery failed: " +
+
+                    error.localizedDescription +
+
+                    "\n\nMacBox must close to protect the VM library."
+                )
+            }
+
+            throw operationError
+        }
+
+        NSLog(
+
+            "MacBox: Virtual machine duplicated as %@ at %@.",
+
+            newName,
+
+            destination.path
+        )
+    }
+
+    // Copy the selected VM using a user-defined name.
+
+    private func copyVM(row: Int) {
+
+        guard vmList.indices.contains(row) else {
+
+            return
+        }
+
+        do {
+
+            // Finish any active details-panel editing
+            // before capturing the selected VM.
+
+            if let window = view.window {
+
+                guard window.makeFirstResponder(nil) else {
+
+                    return
+                }
+            }
+
+            let target = try vmRenameTarget(
+                row: row
+            )
+
+            try ensureVMDuplicationIsAllowed(
+                target: target
+            )
+
+            let alert = NSAlert()
+
+            alert.alertStyle = .informational
+
+            alert.messageText = NSLocalizedString(
+
+                "Duplicate Virtual Machine",
+
+                comment: ""
+            )
+
+            alert.informativeText = """
+
+            Create an independent copy of \(target.name ?? "this virtual machine"), including its configuration and virtual hard disks.
+
+            The original virtual machine will remain unchanged.
+            """
+
+            let nameField = NSTextField(
+
+                frame: NSRect(
+
+                    x: 0,
+
+                    y: 0,
+
+                    width: 360,
+
+                    height: 24
+                )
+            )
+
+            let suffix = " (Copy)"
+
+            let originalName =
+                target.name ?? "Virtual Machine"
+
+            // Keep the suggested name within the
+            // existing 32-character display-name limit.
+
+            nameField.stringValue =
+
+                String(
+                    originalName.prefix(
+                        nameTextFieldMaxLimit - suffix.count
+                    )
+                ) + suffix
+
+            nameField.placeholderString =
+                NSLocalizedString(
+
+                    "New virtual machine name",
+
+                    comment: ""
+                )
+
+            alert.accessoryView = nameField
+
+            alert.addButton(
+
+                withTitle: NSLocalizedString(
+
+                    "Duplicate",
+
+                    comment: ""
+                )
+            )
+
+            alert.addButton(
+
+                withTitle: NSLocalizedString(
+
+                    "Cancel",
+
+                    comment: ""
+                )
+            )
+
+            alert.window.initialFirstResponder =
+                nameField
+
+            guard alert.runModal() ==
+                    .alertFirstButtonReturn else {
+
+                return
+            }
+
+            let newName = nameField.stringValue
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+
+            guard !newName.isEmpty,
+
+                newName.count <= nameTextFieldMaxLimit,
+
+                !newName.unicodeScalars.contains(where: {
+
+                    CharacterSet.controlCharacters
+                        .contains($0)
+
+                }) else {
+
+                throw vmManagementFailure(
+                    "Enter a valid virtual machine name of up to 32 characters."
+                )
+            }
+
+            guard !vmList.contains(where: {
+
+                ($0.name ?? "")
+                    .precomposedStringWithCanonicalMapping
+                    .caseInsensitiveCompare(
+                        newName.precomposedStringWithCanonicalMapping
+                    ) == .orderedSame
+
+            }) else {
+
+                throw vmManagementFailure(
+                    "A virtual machine with this name already exists."
+                )
+            }
+
+            try duplicateRegisteredVM(
+
+                target: target,
+
+                newName: newName
+            )
+
+            vmsTableView.reloadData()
+
+            if !vmList.isEmpty {
+
+                reselectTableRow(
+                    row: vmList.count - 1
+                )
+            }
+
+        } catch {
+
+            showVMManagementError(error)
+
+            if vmFolderRecoveryRequired {
+
+                NSApp.terminate(nil)
+
+                return
+            }
+
+            vmsTableView.reloadData()
+
+            if vmList.indices.contains(row) {
+
+                reselectTableRow(row: row)
             }
         }
     }
@@ -4176,6 +4619,15 @@ private func vmFolderRenameRecordURL() throws -> URL {
     )
 }
 
+private func vmDuplicationRecordURL() throws -> URL {
+
+    try vmFolderRenameRecordURL()
+        .deletingLastPathComponent()
+        .appendingPathComponent(
+            "PendingDuplication.json"
+        )
+}
+
 private func recoverVMFolderRenameAtStartup() -> Bool {
 
     #if DEBUG || MACBOX_STORAGE_UI_TEST
@@ -4189,14 +4641,35 @@ private func recoverVMFolderRenameAtStartup() -> Bool {
         let recordURL =
             try vmFolderRenameRecordURL()
 
-        guard try VMStorageRelocationPlan
-            .hasPendingVMFolderRename(
+        let duplicationRecordURL =
+            try vmDuplicationRecordURL()
 
-                recordURL: recordURL
+        let renamePending =
+            try VMStorageRelocationPlan
+                .hasPendingVMFolderRename(
 
-            ) else {
+                    recordURL: recordURL
+                )
+
+        let duplicationPending =
+            try VMStorageRelocationPlan
+                .hasPendingVMDuplication(
+
+                    recordURL: duplicationRecordURL
+                )
+
+        guard renamePending || duplicationPending else {
 
             return true
+        }
+
+        // These operations must never overlap.
+
+        guard !(renamePending && duplicationPending) else {
+
+            throw vmManagementFailure(
+                "Multiple VM management transactions require recovery. No automatic changes have been made."
+            )
         }
 
         // Recovery must not modify storage while
@@ -4215,20 +4688,41 @@ private func recoverVMFolderRenameAtStartup() -> Bool {
 
         #endif
 
-        try VMStorageRelocationPlan
-            .recoverVMFolderRename(
+        if renamePending {
 
-                library: homeDirURL,
+            try VMStorageRelocationPlan
+                .recoverVMFolderRename(
 
-                recordURL: recordURL,
+                    library: homeDirURL,
 
-                managementLab:
-                    usesVMFolderManagementLab
+                    recordURL: recordURL,
+
+                    managementLab:
+                        usesVMFolderManagementLab
+                )
+
+            NSLog(
+                "MacBox: VM folder rename startup recovery completed."
             )
+        }
 
-        NSLog(
-            "MacBox: VM folder rename startup recovery completed."
-        )
+        if duplicationPending {
+
+            try VMStorageRelocationPlan
+                .recoverVMDuplication(
+
+                    library: homeDirURL,
+
+                    recordURL: duplicationRecordURL,
+
+                    managementLab:
+                        usesVMFolderManagementLab
+                )
+
+            NSLog(
+                "MacBox: VM duplication startup recovery completed."
+            )
+        }
 
         return true
 
@@ -4243,7 +4737,7 @@ private func recoverVMFolderRenameAtStartup() -> Bool {
         alert.alertStyle = .critical
 
         alert.messageText =
-            "VM folder rename recovery required"
+            "VM management recovery required"
 
         alert.informativeText =
             error.localizedDescription +
@@ -5167,18 +5661,27 @@ extension MainViewController: NSMenuDelegate {
 
             menu.addItem(renameFolderItem)
 
-            menu.addItem(
-                NSMenuItem(
-                    title: NSLocalizedString(
-                        "Duplicate",
-                        comment: ""
-                    ),
-                    action: #selector(
-                        tableViewDuplicateAction(_:)
-                    ),
-                    keyEquivalent: ""
-                )
+            let duplicateItem = NSMenuItem(
+
+                title: NSLocalizedString(
+
+                    "Duplicate…",
+
+                    comment: ""
+                ),
+
+                action: #selector(
+
+                    tableViewDuplicateAction(_:)
+
+                ),
+
+                keyEquivalent: ""
             )
+
+            duplicateItem.target = self
+
+            menu.addItem(duplicateItem)
 
         } else {
 
