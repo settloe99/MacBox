@@ -40,15 +40,35 @@ class AddVMViewController: NSViewController {
         // Config views
         configView()
 
-        // Populate VM templates
-        populateVMTemplates()
     }
 
     // View will appear
     override func viewWillAppear() {
-        // Remove fullscreen window button
+
+        super.viewWillAppear()
+
         self.view.window?.styleMask.remove(.fullScreen)
         self.view.window?.styleMask.remove(.resizable)
+
+        let previousSelection =
+            vmTemplateComboBox.indexOfSelectedItem
+
+        if previousSelection >= 0 {
+
+            vmTemplateComboBox.deselectItem(
+                at: previousSelection
+            )
+        }
+
+        currentVMTemplate = nil
+
+        populateVMTemplates()
+
+        vmTemplateComboBox.selectItem(at: 0)
+
+        vmTemplateShaderOption.isTransparent = true
+
+        setVMSpecs(vmConfigPath: "")
     }
 
     // Config views initial properties
@@ -104,6 +124,71 @@ class AddVMViewController: NSViewController {
         }
         // Add and sort VM templates list
         vmTemplateList.append(contentsOf: vmTemplateListSort.sorted(by: { $0.year ?? "" < $1.year ?? "" }))
+
+        // Discover separately stored custom templates.
+
+        do {
+
+            let root =
+                try VMStorageRelocationPlan
+                    .customVMTemplateRoot()
+
+            let customTemplates =
+                try VMStorageRelocationPlan
+                    .listCustomVMTemplates(
+                        root: root
+                    )
+
+            for template in customTemplates {
+
+                let directory =
+                    VMStorageRelocationPlan
+                        .customVMTemplateDirectory(
+
+                            root: root,
+
+                            id: template.id
+                        )
+
+                var entry = VMTemplate()
+
+                entry.name = template.name
+
+                entry.year = NSLocalizedString(
+                    "Custom",
+                    comment: ""
+                )
+
+                entry.machineLogo = template.machineLogo
+
+                entry.configPath = directory
+                    .appendingPathComponent("86box.cfg")
+                    .path
+
+                entry.customTemplateID = template.id
+
+                entry.customDescription =
+                    template.description
+
+                vmTemplateList.append(entry)
+            }
+
+        } catch {
+
+            let alert = NSAlert()
+
+            alert.alertStyle = .warning
+
+            alert.messageText =
+                "Unable to load custom VM templates"
+
+            alert.informativeText =
+                error.localizedDescription
+
+            alert.addButton(withTitle: "OK")
+
+            alert.runModal()
+        }
 
         // Reload combo box data
         vmTemplateComboBox.reloadData()
@@ -232,8 +317,78 @@ class AddVMViewController: NSViewController {
             }
         }
 
-        let vm = createVM(name: vmNameTextField.stringValue, description: vmDescriptionTextView.string, path: nil, logo: logo)
-        MainViewController.instance.addVM(vm: vm, vmTemplate: currentVMTemplate)
+        let description: String
+
+        if currentVMTemplate?.isCustom == true,
+
+        vmDescriptionTextView.string.isEmpty {
+
+            description =
+                currentVMTemplate?.customDescription ?? ""
+
+        } else {
+
+            description = vmDescriptionTextView.string
+        }
+
+        let vm = createVM(
+
+            name: vmNameTextField.stringValue,
+
+            description: description,
+
+            path: nil,
+
+            logo: logo
+        )
+
+        if let templateID =
+            currentVMTemplate?.customTemplateID {
+
+            do {
+
+                try MainViewController.instance
+                    .createVMFromCustomTemplate(
+
+                        vm: vm,
+
+                        templateID: templateID
+                    )
+
+            } catch {
+
+                let alert = NSAlert()
+
+                alert.alertStyle = .warning
+
+                alert.messageText =
+                    "Unable to create virtual machine"
+
+                alert.informativeText =
+                    error.localizedDescription
+
+                alert.addButton(withTitle: "OK")
+
+                alert.runModal()
+
+                if MainViewController.instance
+                    .vmManagementNeedsRecovery {
+
+                    NSApp.terminate(nil)
+                }
+
+                return
+            }
+
+        } else {
+
+            MainViewController.instance.addVM(
+
+                vm: vm,
+
+                vmTemplate: currentVMTemplate
+            )
+        }
 
         // Dismiss the add VM tabVC modal view
         if let tabVC = self.parent as? NSTabViewController {
@@ -288,6 +443,17 @@ extension AddVMViewController: NSComboBoxDelegate, NSComboBoxDataSource {
             // Set current vm template
             let vmTemplate = vmTemplateList[vmTemplateComboBox.indexOfSelectedItem]
             currentVMTemplate = vmTemplateComboBox.indexOfSelectedItem == 0 ? nil : vmTemplate
+
+            // Custom templates already contain their own
+            // validated shader configuration and resources.
+
+            if vmTemplate.isCustom {
+
+                vmTemplateShaderOption.isTransparent = true
+
+                vmTemplateShaderOption.state = .off
+            }
+
             // Set current vm template specs
             setVMSpecs(vmConfigPath: vmTemplate.configPath ?? "")
         }

@@ -3277,6 +3277,748 @@ class MainViewController: NSViewController {
         }
     }
 
+    // MARK: - Custom template management
+
+    private func ensureCustomTemplateManagementIsAllowed() throws {
+
+        #if DEBUG || MACBOX_STORAGE_UI_TEST
+
+        throw vmManagementFailure(
+            "Custom template management is unavailable in this test configuration."
+        )
+
+        #else
+
+        guard !storageRelocationInProgress,
+            !storageRecoveryRequired,
+            !vmFolderRecoveryRequired,
+            !hasActiveComponentInstallation else {
+
+            throw vmManagementFailure(
+                "Complete the current storage or component operation first."
+            )
+        }
+
+        try ensureStorageRelocationIsIdle()
+
+        let renameRecord =
+            try vmFolderRenameRecordURL()
+
+        let duplicationRecord =
+            try vmDuplicationRecordURL()
+
+        let renamePending =
+            try VMStorageRelocationPlan
+                .hasPendingVMFolderRename(
+                    recordURL: renameRecord
+                )
+
+        let duplicationPending =
+            try VMStorageRelocationPlan
+                .hasPendingVMDuplication(
+                    recordURL: duplicationRecord
+                )
+
+        guard !renamePending,
+            !duplicationPending else {
+
+            throw vmManagementFailure(
+                "A pending VM management transaction requires recovery. Restart MacBox before continuing."
+            )
+        }
+
+        #endif
+    }
+
+    @objc private func tableViewSaveAsTemplateAction(
+        _ sender: AnyObject
+    ) {
+
+        let row = vmsTableView.clickedRow
+
+        guard vmList.indices.contains(row) else {
+            return
+        }
+
+        do {
+
+            if let window = view.window {
+
+                guard window.makeFirstResponder(nil) else {
+                    return
+                }
+            }
+
+            let target = try vmRenameTarget(
+                row: row
+            )
+
+            try ensureCustomTemplateManagementIsAllowed()
+
+            try ensureVMDuplicationIsAllowed(
+                target: target
+            )
+
+            let original = vmList[row]
+
+            let alert = NSAlert()
+
+            alert.alertStyle = .informational
+
+            alert.messageText = NSLocalizedString(
+                "Save as Template",
+                comment: ""
+            )
+
+            alert.informativeText = """
+
+            Save the hardware configuration of \(target.name ?? "this virtual machine") as a reusable template.
+
+            Virtual disks, attached media, saved machine state and inherited machine identities will not be included.
+            """
+
+            let accessory = NSView(
+                frame: NSRect(
+                    x: 0,
+                    y: 0,
+                    width: 360,
+                    height: 170
+                )
+            )
+
+            let nameLabel = NSTextField(
+                labelWithString: NSLocalizedString(
+                    "Template name",
+                    comment: ""
+                )
+            )
+
+            nameLabel.font =
+                .systemFont(ofSize: 12, weight: .medium)
+
+            nameLabel.frame = NSRect(
+                x: 0,
+                y: 150,
+                width: 360,
+                height: 18
+            )
+
+            let nameField = NSTextField(
+                frame: NSRect(
+                    x: 0,
+                    y: 120,
+                    width: 360,
+                    height: 24
+                )
+            )
+
+            nameField.stringValue = String(
+                (target.name ?? "Custom Template")
+                    .prefix(32)
+            )
+
+            let descriptionLabel = NSTextField(
+                labelWithString: NSLocalizedString(
+                    "Description",
+                    comment: ""
+                )
+            )
+
+            descriptionLabel.font =
+                .systemFont(ofSize: 12, weight: .medium)
+
+            descriptionLabel.frame = NSRect(
+                x: 0,
+                y: 94,
+                width: 360,
+                height: 18
+            )
+
+            let descriptionScroll = NSScrollView(
+                frame: NSRect(
+                    x: 0,
+                    y: 0,
+                    width: 360,
+                    height: 88
+                )
+            )
+
+            descriptionScroll.borderType = .bezelBorder
+            descriptionScroll.hasVerticalScroller = true
+            descriptionScroll.hasHorizontalScroller = false
+
+            let descriptionView = NSTextView(
+                frame: NSRect(
+                    origin: .zero,
+                    size: descriptionScroll.contentSize
+                )
+            )
+
+            descriptionView.isRichText = false
+            descriptionView.importsGraphics = false
+
+            descriptionView.font =
+                .systemFont(ofSize: 13)
+
+            descriptionView.string =
+                original.description ?? ""
+
+            descriptionView.isVerticallyResizable = true
+            descriptionView.isHorizontallyResizable = false
+
+            descriptionView.autoresizingMask = [.width]
+
+            descriptionView.textContainer?.widthTracksTextView =
+                true
+
+            descriptionScroll.documentView =
+                descriptionView
+
+            accessory.addSubview(nameLabel)
+            accessory.addSubview(nameField)
+            accessory.addSubview(descriptionLabel)
+            accessory.addSubview(descriptionScroll)
+
+            alert.accessoryView = accessory
+
+            alert.addButton(
+                withTitle: NSLocalizedString(
+                    "Save Template",
+                    comment: ""
+                )
+            )
+
+            alert.addButton(
+                withTitle: NSLocalizedString(
+                    "Cancel",
+                    comment: ""
+                )
+            )
+
+            alert.window.initialFirstResponder =
+                nameField
+
+            guard alert.runModal() ==
+                    .alertFirstButtonReturn else {
+
+                return
+            }
+
+            let name = nameField.stringValue
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+
+            let description =
+                descriptionView.string
+
+            guard !name.isEmpty,
+                name.count <= 32,
+                !name.unicodeScalars.contains(where: {
+
+                    CharacterSet.controlCharacters
+                        .contains($0)
+
+                }) else {
+
+                throw vmManagementFailure(
+                    "Enter a valid template name of up to 32 characters."
+                )
+            }
+
+            guard description.count <= 2048 else {
+
+                throw vmManagementFailure(
+                    "Template descriptions must not exceed 2048 characters."
+                )
+            }
+
+            // Revalidate after the modal dialogue,
+            // before starting filesystem work.
+
+            try ensureCustomTemplateManagementIsAllowed()
+
+            try ensureVMDuplicationIsAllowed(
+                target: target
+            )
+
+            let source = URL(
+                fileURLWithPath: target.path,
+                isDirectory: true
+            ).standardizedFileURL
+
+            let root = try VMStorageRelocationPlan
+                .customVMTemplateRoot()
+
+            let machineLogo =
+                vmList[target.row].logo
+
+            storageRelocationInProgress = true
+
+            defer {
+                storageRelocationInProgress = false
+            }
+
+            let template = try performStorageWork(
+                title: "Saving Custom Template",
+                message:
+                    "Preparing configuration and verifying template resources…"
+            ) {
+
+                try VMStorageRelocationPlan
+                    .saveCustomVMTemplate(
+                        source: source,
+                        root: root,
+                        name: name,
+                        description: description,
+                        machineLogo: machineLogo
+                    )
+            }
+
+            let confirmation = NSAlert()
+
+            confirmation.alertStyle = .informational
+
+            confirmation.messageText =
+                "Custom template saved"
+
+            confirmation.informativeText = """
+
+            \(template.name) is now available in the Add Virtual Machine template selector.
+            """
+
+            confirmation.addButton(withTitle: "OK")
+
+            confirmation.runModal()
+
+        } catch {
+
+            showVMManagementError(error)
+        }
+    }
+
+    @objc private func manageCustomTemplatesAction(
+        _ sender: AnyObject
+    ) {
+
+        do {
+
+            try ensureCustomTemplateManagementIsAllowed()
+
+            let root = try VMStorageRelocationPlan
+                .customVMTemplateRoot()
+
+            let templates = try VMStorageRelocationPlan
+                .listCustomVMTemplates(
+                    root: root
+                )
+
+            guard !templates.isEmpty else {
+
+                let alert = NSAlert()
+
+                alert.alertStyle = .informational
+
+                alert.messageText =
+                    "No custom templates"
+
+                alert.informativeText =
+                    "To create a reusable template, right-click a virtual machine and select Save as Template."
+
+                alert.addButton(withTitle: "OK")
+
+                alert.runModal()
+
+                return
+            }
+
+            let alert = NSAlert()
+
+            alert.alertStyle = .informational
+
+            alert.messageText = NSLocalizedString(
+                "Manage Custom Templates",
+                comment: ""
+            )
+
+            alert.informativeText = """
+
+            Select a custom template to remove.
+
+            Removing a template will not affect any virtual machines created from it or any built-in templates.
+            """
+
+            let selector = NSPopUpButton(
+                frame: NSRect(
+                    x: 0,
+                    y: 0,
+                    width: 360,
+                    height: 26
+                ),
+                pullsDown: false
+            )
+
+            selector.addItems(
+                withTitles: templates.map { $0.name }
+            )
+
+            selector.selectItem(at: 0)
+
+            alert.accessoryView = selector
+
+            alert.addButton(
+                withTitle: NSLocalizedString(
+                    "Remove…",
+                    comment: ""
+                )
+            )
+
+            alert.addButton(
+                withTitle: NSLocalizedString(
+                    "Cancel",
+                    comment: ""
+                )
+            )
+
+            guard alert.runModal() ==
+                    .alertFirstButtonReturn else {
+
+                return
+            }
+
+            let selectedIndex =
+                selector.indexOfSelectedItem
+
+            guard templates.indices.contains(
+                selectedIndex
+            ) else {
+
+                return
+            }
+
+            let selected =
+                templates[selectedIndex]
+
+            let confirmation = NSAlert()
+
+            confirmation.alertStyle = .warning
+
+            confirmation.messageText =
+                "Remove custom template?"
+
+            confirmation.informativeText = """
+
+            "\(selected.name)" will be moved to the Trash.
+
+            Existing virtual machines will remain unchanged.
+            """
+
+            // Make cancellation the default for
+            // the destructive confirmation dialogue.
+
+            confirmation.addButton(
+                withTitle: NSLocalizedString(
+                    "Cancel",
+                    comment: ""
+                )
+            )
+
+            confirmation.addButton(
+                withTitle: NSLocalizedString(
+                    "Move to Trash",
+                    comment: ""
+                )
+            )
+
+            guard confirmation.runModal() ==
+                    .alertSecondButtonReturn else {
+
+                return
+            }
+
+            try ensureCustomTemplateManagementIsAllowed()
+
+            try VMStorageRelocationPlan
+                .deleteCustomVMTemplate(
+                    root: root,
+                    id: selected.id
+                )
+
+        } catch {
+
+            showVMManagementError(error)
+        }
+    }
+
+    // MARK: - Custom template VM creation
+
+    var vmManagementNeedsRecovery: Bool {
+
+        vmFolderRecoveryRequired
+    }
+
+    func createVMFromCustomTemplate(
+        vm: VM,
+        templateID: UUID
+    ) throws {
+
+        #if DEBUG || MACBOX_STORAGE_UI_TEST
+
+        throw vmManagementFailure(
+            "Custom template creation is unavailable in this test configuration."
+        )
+
+        #else
+
+        guard !storageRelocationInProgress,
+
+            !storageRecoveryRequired,
+
+            !vmFolderRecoveryRequired,
+
+            !hasActiveComponentInstallation else {
+
+            throw vmManagementFailure(
+                "Complete the current storage or component operation first."
+            )
+        }
+
+        try ensureStorageRelocationIsIdle()
+
+        let library = homeDirURL.standardizedFileURL
+
+        let parent: URL
+
+        #if MACBOX_RELEASE_TEST
+
+        guard validateReleaseTestVMRoot() else {
+
+            throw vmManagementFailure(
+                "The Release-Test library could not be validated."
+            )
+        }
+
+        parent = releaseTestVMManagementLab
+
+        guard parent.path ==
+                parent.resolvingSymlinksInPath().path else {
+
+            throw vmManagementFailure(
+                "The Release-Test laboratory is unsafe."
+            )
+        }
+
+        if !fileManager.fileExists(atPath: parent.path) {
+
+            try fileManager.createDirectory(
+
+                at: parent,
+
+                withIntermediateDirectories: false,
+
+                attributes: [
+                    .posixPermissions: 0o700
+                ]
+            )
+        }
+
+        guard isSafeReleaseTestDirectory(parent) else {
+
+            throw vmManagementFailure(
+                "The Release-Test laboratory could not be validated."
+            )
+        }
+
+        #else
+
+        parent = library
+
+        #endif
+
+        let templateRoot =
+            try VMStorageRelocationPlan
+                .customVMTemplateRoot()
+
+        let recordURL =
+            try vmDuplicationRecordURL()
+
+        let renameRecordURL =
+            try vmFolderRenameRecordURL()
+
+        let renamePending =
+            try VMStorageRelocationPlan
+                .hasPendingVMFolderRename(
+                    recordURL: renameRecordURL
+                )
+
+        let duplicationPending =
+            try VMStorageRelocationPlan
+                .hasPendingVMDuplication(
+                    recordURL: recordURL
+                )
+
+        guard !renamePending,
+
+            !duplicationPending else {
+
+            vmFolderRecoveryRequired = true
+
+            storageRecoveryRequired = true
+
+            throw vmManagementFailure(
+                "An existing VM management transaction requires recovery."
+            )
+        }
+
+        let destination = parent.appendingPathComponent(
+
+            "VM-" + UUID().uuidString,
+
+            isDirectory: true
+        )
+
+        let originalVMs = vmList
+
+        let managementLab =
+            usesVMFolderManagementLab
+
+        let creation =
+            VMStorageRelocationPlan.CustomTemplateCreation(
+
+                root: templateRoot,
+
+                id: templateID,
+
+                vm: vm
+            )
+
+        storageRelocationInProgress = true
+
+        defer {
+
+            storageRelocationInProgress = false
+        }
+
+        do {
+
+            let candidate = try performStorageWork(
+
+                title: "Creating Virtual Machine",
+
+                message:
+                    "Preparing virtual machine from custom template…"
+
+            ) {
+
+                try VMStorageRelocationPlan
+                    .duplicateVMDirectory(
+
+                        library: library,
+
+                        vms: originalVMs,
+
+                        row: nil,
+
+                        newName: vm.name ?? "",
+
+                        destination: destination,
+
+                        recordURL: recordURL,
+
+                        managementLab: managementLab,
+
+                        mode: .configurationOnly,
+
+                        templateCreation: creation
+                    )
+            }
+
+            vmList = candidate
+
+        } catch {
+
+            let operationError = error
+
+            var committed = false
+
+            do {
+
+                if try VMStorageRelocationPlan
+                    .hasPendingVMDuplication(
+                        recordURL: recordURL
+                    ) {
+
+                    try ensureStorageRelocationIsIdle()
+
+                    try VMStorageRelocationPlan
+                        .recoverVMDuplication(
+
+                            library: library,
+
+                            recordURL: recordURL,
+
+                            managementLab: managementLab
+                        )
+
+                    let registry = library
+                        .appendingPathComponent("Config")
+
+                    let recovered = try JSONDecoder().decode(
+
+                        [VM].self,
+
+                        from: Data(contentsOf: registry)
+                    )
+
+                    vmList = recovered
+
+                    committed = recovered.contains(where: {
+
+                        $0.path == destination.path
+                    })
+                }
+
+            } catch {
+
+                vmFolderRecoveryRequired = true
+
+                storageRecoveryRequired = true
+
+                throw vmManagementFailure(
+
+                    "Automatic template VM creation recovery failed: " +
+
+                    error.localizedDescription +
+
+                    "\n\nMacBox must close to protect the VM library."
+                )
+            }
+
+            guard committed else {
+
+                throw operationError
+            }
+        }
+
+        vmsTableView.reloadData()
+
+        if !vmList.isEmpty {
+
+            reselectTableRow(
+                row: vmList.count - 1
+            )
+        }
+
+        NSLog(
+
+            "MacBox: Created virtual machine from custom template at %@.",
+
+            destination.path
+        )
+
+        #endif
+    }
+
     // MARK: - Virtual machine duplication
 
     private func ensureVMDuplicationIsAllowed(
@@ -5794,6 +6536,34 @@ extension MainViewController: NSMenuDelegate {
 
         menu.removeAllItems()
 
+        // Append template management regardless of
+        // whether a VM or an empty table area was clicked.
+
+        defer {
+
+            if !menu.items.isEmpty {
+                menu.addItem(.separator())
+            }
+
+            let manageTemplatesItem = NSMenuItem(
+
+                title: NSLocalizedString(
+                    "Manage Custom Templates…",
+                    comment: ""
+                ),
+
+                action: #selector(
+                    manageCustomTemplatesAction(_:)
+                ),
+
+                keyEquivalent: ""
+            )
+
+            manageTemplatesItem.target = self
+
+            menu.addItem(manageTemplatesItem)
+        }
+
         if vmList.indices.contains(vmsTableView.clickedRow) {
 
             // Right-clicked on a VM cell.
@@ -5871,6 +6641,24 @@ extension MainViewController: NSMenuDelegate {
             duplicateItem.target = self
 
             menu.addItem(duplicateItem)
+
+            let saveTemplateItem = NSMenuItem(
+
+                title: NSLocalizedString(
+                    "Save as Template…",
+                    comment: ""
+                ),
+
+                action: #selector(
+                    tableViewSaveAsTemplateAction(_:)
+                ),
+
+                keyEquivalent: ""
+            )
+
+            saveTemplateItem.target = self
+
+            menu.addItem(saveTemplateItem)
 
         } else {
 

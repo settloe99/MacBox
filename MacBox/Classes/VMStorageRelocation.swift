@@ -2697,6 +2697,798 @@ extension VMStorageRelocationPlan {
     }
 }
 
+// MARK: - Custom VM templates
+
+extension VMStorageRelocationPlan {
+
+    struct CustomVMTemplate: Codable {
+
+        let format: Int
+        let id: UUID
+        let name: String
+        let description: String
+        let machineLogo: String?
+    }
+
+    private static func templateFailure(
+        _ message: String
+    ) -> NSError {
+
+        NSError(
+            domain: "MacBox.CustomVMTemplate",
+            code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey: message
+            ]
+        )
+    }
+
+    // Keep custom templates outside the application
+    // bundle and isolate each build environment.
+
+    static func customVMTemplateRoot() throws -> URL {
+
+        let fm = FileManager.default
+
+        let support = try fm.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+
+        #if MACBOX_RELEASE_TEST
+
+        let identifier =
+            "io.github.settloe99.MacBoxReleaseTest"
+
+        #elseif DEBUG
+
+        let identifier =
+            "io.github.settloe99.MacBoxDev"
+
+        #else
+
+        let identifier =
+            "io.github.settloe99.MacBox"
+
+        #endif
+
+        let root = support
+
+            .appendingPathComponent(
+                identifier,
+                isDirectory: true
+            )
+
+            .appendingPathComponent(
+                "CustomVMTemplates",
+                isDirectory: true
+            )
+
+            .standardizedFileURL
+
+        guard root.path ==
+                root.resolvingSymlinksInPath().path else {
+
+            throw templateFailure(
+                "The custom template storage path is unsafe."
+            )
+        }
+
+        try fm.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [
+                .posixPermissions: 0o700
+            ]
+        )
+
+        try requireDirectory(root)
+
+        return root
+    }
+
+    static func customVMTemplateDirectory(
+        root: URL,
+        id: UUID
+    ) -> URL {
+
+        root.appendingPathComponent(
+
+            "Template-" + id.uuidString,
+
+            isDirectory: true
+        )
+    }
+
+    private static func validateCustomTemplateMetadata(
+        _ template: CustomVMTemplate
+    ) throws {
+
+        guard template.format == 1 else {
+
+            throw templateFailure(
+                "Unsupported custom template format."
+            )
+        }
+
+        guard !template.name.isEmpty,
+
+              template.name.count <= 32,
+
+              template.name ==
+                template.name.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ),
+
+              !template.name.unicodeScalars.contains(
+                where: {
+                    CharacterSet.controlCharacters.contains($0)
+                }
+              ) else {
+
+            throw templateFailure(
+                "Enter a valid template name of up to 32 characters."
+            )
+        }
+
+        guard template.description.count <= 2048 else {
+
+            throw templateFailure(
+                "Template descriptions must not exceed 2048 characters."
+            )
+        }
+    }
+
+    // Convert a VM configuration into a portable
+    // hardware-only template configuration.
+
+    static func portableCustomTemplateConfiguration(
+        in configuration: String,
+        source: URL
+    ) throws -> String {
+
+        let source = source.standardizedFileURL
+
+        // Our existing duplication validator expects
+        // a sibling destination. This is a hypothetical
+        // path used for validation only.
+
+        let hypotheticalDestination = source
+
+            .deletingLastPathComponent()
+
+            .appendingPathComponent(
+
+                "Template-Preparation-" + UUID().uuidString,
+
+                isDirectory: true
+            )
+
+        let prepared =
+            try prepareConfigurationOnlyDuplicate(
+
+                in: configuration,
+
+                source: source,
+
+                destination: hypotheticalDestination
+            )
+
+        let shaderRoot = hypotheticalDestination
+
+            .appendingPathComponent(
+                "shaders",
+                isDirectory: true
+            )
+
+        let shaderKeys = try NSRegularExpression(
+            pattern: #"^(?:video_gl_shader|shader[0-9]+)$"#
+        )
+
+        var portableLines: [String] = []
+
+        for line in prepared.components(
+            separatedBy: "\n"
+        ) {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            guard !trimmed.hasPrefix("#"),
+
+                  !trimmed.hasPrefix(";"),
+
+                  let equals = trimmed.firstIndex(
+                    of: "="
+                  ) else {
+
+                portableLines.append(line)
+
+                continue
+            }
+
+            let key = String(
+                trimmed[..<equals]
+            )
+            .trimmingCharacters(
+                in: .whitespaces
+            )
+            .lowercased()
+
+            guard shaderKeys.firstMatch(
+
+                in: key,
+
+                range: NSRange(
+                    location: 0,
+                    length: (key as NSString).length
+                )
+
+            ) != nil else {
+
+                portableLines.append(line)
+
+                continue
+            }
+
+            let value = String(
+
+                trimmed[
+                    trimmed.index(after: equals)...
+                ]
+
+            ).trimmingCharacters(
+                in: .whitespaces
+            )
+
+            guard !value.isEmpty else {
+
+                portableLines.append(line)
+
+                continue
+            }
+
+            let resource = URL(
+
+                fileURLWithPath:
+
+                    value.hasPrefix("/")
+                        ? value
+                        : hypotheticalDestination.path +
+                            "/" + value
+
+            ).standardizedFileURL
+
+            guard resource.path.hasPrefix(
+                      shaderRoot.path + "/"
+                  ),
+
+                  resource.pathExtension.lowercased()
+                    == "glsl" else {
+
+                throw templateFailure(
+                    "Invalid portable shader reference: \(value)"
+                )
+            }
+
+            let relativePath = String(
+
+                resource.path.dropFirst(
+                    hypotheticalDestination.path.count + 1
+                )
+            )
+
+            portableLines.append(
+                "\(key) = \(relativePath)"
+            )
+        }
+
+        return portableLines.joined(
+            separator: "\n"
+        )
+    }
+
+    // Read and validate an individual published
+    // custom template.
+
+    static func loadCustomVMTemplate(
+        root: URL,
+        id: UUID
+    ) throws -> CustomVMTemplate {
+
+        let root = root.standardizedFileURL
+
+        try requireDirectory(root)
+
+        let directory =
+            customVMTemplateDirectory(
+                root: root,
+                id: id
+            )
+
+        try requireDirectory(directory)
+
+        try inspectFolderRenameTree(directory)
+
+        let metadataURL = directory
+            .appendingPathComponent("Template.json")
+
+        let template = try JSONDecoder().decode(
+
+            CustomVMTemplate.self,
+
+            from: readFolderRenameFile(metadataURL)
+        )
+
+        try validateCustomTemplateMetadata(template)
+
+        guard template.id == id else {
+
+            throw templateFailure(
+                "Custom template identity does not match its directory."
+            )
+        }
+
+        let configurationURL = directory
+            .appendingPathComponent("86box.cfg")
+
+        let configurationData =
+            try readFolderRenameFile(configurationURL)
+
+        guard let configuration = String(
+
+            data: configurationData,
+
+            encoding: .utf8
+
+        ) else {
+
+            throw templateFailure(
+                "Custom template configuration is not valid UTF-8."
+            )
+        }
+
+        // Revalidate the saved configuration and
+        // all referenced resources. A valid published
+        // template must already be portable.
+
+        let validated =
+            try portableCustomTemplateConfiguration(
+
+                in: configuration,
+
+                source: directory
+            )
+
+        guard validated == configuration else {
+
+            throw templateFailure(
+                "The custom template contains inherited or non-portable configuration settings."
+            )
+        }
+
+        return template
+    }
+
+    // Discover published custom templates.
+    //
+    // Private staging directories are deliberately
+    // excluded from discovery.
+
+    // Remove a published custom template without
+    // modifying any virtual machine or built-in template.
+
+    static func deleteCustomVMTemplate(
+        root: URL,
+        id: UUID
+    ) throws {
+
+        let fm = FileManager.default
+
+        let root = root.standardizedFileURL
+
+        try requireDirectory(root)
+
+        let directory = customVMTemplateDirectory(
+            root: root,
+            id: id
+        )
+
+        try requireDirectory(directory)
+
+        guard directory.deletingLastPathComponent().path ==
+                root.path else {
+
+            throw templateFailure(
+                "Invalid custom template deletion path."
+            )
+        }
+
+        let identity =
+            try publicationIdentity(directory)
+
+        let template = try loadCustomVMTemplate(
+            root: root,
+            id: id
+        )
+
+        guard try publicationIdentity(directory) ==
+                identity else {
+
+            throw templateFailure(
+                "The custom template changed before deletion."
+            )
+        }
+
+        // Use the macOS Trash rather than permanently
+        // deleting the template's files.
+
+        try fm.trashItem(
+            at: directory,
+            resultingItemURL: nil
+        )
+
+        guard try identityIfPresent(directory) == nil else {
+
+            throw templateFailure(
+                "The custom template could not be removed."
+            )
+        }
+
+        NSLog(
+            "MacBox: Moved custom VM template %@ to Trash.",
+            template.name
+        )
+    }
+
+    static func listCustomVMTemplates(
+        root: URL
+    ) throws -> [CustomVMTemplate] {
+
+        let fm = FileManager.default
+
+        let root = root.standardizedFileURL
+
+        try requireDirectory(root)
+
+        let entries = try fm.contentsOfDirectory(
+
+            at: root,
+
+            includingPropertiesForKeys: nil
+        )
+
+        let prefix = "Template-"
+
+        var templates: [CustomVMTemplate] = []
+
+        for entry in entries {
+
+            let filename = entry.lastPathComponent
+
+            guard filename.hasPrefix(prefix) else {
+
+                continue
+            }
+
+            guard let id = UUID(
+
+                uuidString: String(
+                    filename.dropFirst(prefix.count)
+                )
+
+            ),
+
+            filename == prefix + id.uuidString else {
+
+                throw templateFailure(
+                    "Invalid published template directory: \(filename)"
+                )
+            }
+
+            let template =
+                try loadCustomVMTemplate(
+
+                    root: root,
+
+                    id: id
+                )
+
+            templates.append(template)
+        }
+
+        return templates.sorted {
+
+            $0.name.localizedCaseInsensitiveCompare(
+                $1.name
+            ) == .orderedAscending
+        }
+    }
+
+    // Create a verified, independent custom template
+    // without modifying the original VM.
+
+    @discardableResult
+    static func saveCustomVMTemplate(
+        source: URL,
+        root: URL,
+        name: String,
+        description: String,
+        machineLogo: String? = nil
+    ) throws -> CustomVMTemplate {
+
+        let fm = FileManager.default
+
+        let source = source.standardizedFileURL
+
+        let root = root.standardizedFileURL
+
+        try requireDirectory(source)
+
+        try requireDirectory(root)
+
+        guard !contains(source, root),
+
+              !contains(root, source) else {
+
+            throw templateFailure(
+                "The custom template library must be independent of the source VM."
+            )
+        }
+
+        let template = CustomVMTemplate(
+
+            format: 1,
+
+            id: UUID(),
+
+            name: name,
+
+            description: description,
+
+            machineLogo: machineLogo
+        )
+
+        try validateCustomTemplateMetadata(template)
+
+        let existing =
+            try listCustomVMTemplates(
+                root: root
+            )
+
+        guard !existing.contains(where: {
+
+            $0.name.precomposedStringWithCanonicalMapping
+
+                .caseInsensitiveCompare(
+
+                    name.precomposedStringWithCanonicalMapping
+
+                ) == .orderedSame
+
+        }) else {
+
+            throw templateFailure(
+                "A custom template with this name already exists."
+            )
+        }
+
+        try inspectFolderRenameTree(source)
+
+        let sourceIdentity =
+            try publicationIdentity(source)
+
+        let sourceConfig = source
+            .appendingPathComponent("86box.cfg")
+
+        let originalConfiguration =
+            try readFolderRenameFile(sourceConfig)
+
+        guard let configuration = String(
+
+            data: originalConfiguration,
+
+            encoding: .utf8
+
+        ) else {
+
+            throw templateFailure(
+                "The source VM configuration is not valid UTF-8."
+            )
+        }
+
+        let portable =
+            try portableCustomTemplateConfiguration(
+
+                in: configuration,
+
+                source: source
+            )
+
+        let destination =
+            customVMTemplateDirectory(
+
+                root: root,
+
+                id: template.id
+            )
+
+        guard try identityIfPresent(destination) == nil else {
+
+            throw templateFailure(
+                "The template destination already exists."
+            )
+        }
+
+        // Use the same filesystem for staging and
+        // publication so the final rename is atomic.
+
+        let workspace = root.appendingPathComponent(
+
+            ".MacBox-Template-" + UUID().uuidString,
+
+            isDirectory: true
+        )
+
+        try fm.createDirectory(
+
+            at: workspace,
+
+            withIntermediateDirectories: false,
+
+            attributes: [
+                .posixPermissions: 0o700
+            ]
+        )
+
+        let workspaceIdentity =
+            try publicationIdentity(workspace)
+
+        defer {
+
+            if let identity =
+                try? publicationIdentity(workspace),
+
+               identity == workspaceIdentity {
+
+                try? fm.removeItem(at: workspace)
+            }
+        }
+
+        let staged = workspace
+            .appendingPathComponent(
+                "Template",
+                isDirectory: true
+            )
+
+        // Reuse our tested selective copying
+        // mechanism. Only referenced shaders
+        // will be copied from the source VM.
+
+        try stageConfigurationOnlyDuplicate(
+
+            source: source,
+
+            destination: destination,
+
+            staged: staged,
+
+            preparedConfiguration: portable
+        )
+
+        // These directories are created empty by
+        // the existing configuration copy helper.
+        // They are not needed in a stored template.
+
+        for folder in [
+            "disks",
+            "printer",
+            "screenshots"
+        ] {
+
+            let directory = staged
+                .appendingPathComponent(folder)
+
+            guard try fm.contentsOfDirectory(
+                atPath: directory.path
+            ).isEmpty else {
+
+                throw templateFailure(
+                    "Unexpected files in template staging."
+                )
+            }
+
+            try fm.removeItem(at: directory)
+        }
+
+        let stagedConfiguration = staged
+            .appendingPathComponent("86box.cfg")
+
+        try Data(portable.utf8).write(
+
+            to: stagedConfiguration,
+
+            options: .withoutOverwriting
+        )
+
+        let encoder = JSONEncoder()
+
+        encoder.outputFormatting = [
+            .prettyPrinted,
+            .sortedKeys
+        ]
+
+        let metadata = try encoder.encode(template)
+
+        let stagedMetadata = staged
+            .appendingPathComponent("Template.json")
+
+        try metadata.write(
+
+            to: stagedMetadata,
+
+            options: .withoutOverwriting
+        )
+
+        // Validate the staged template before
+        // making it available to the application.
+
+        guard try readFolderRenameFile(
+                  stagedConfiguration
+              ) == Data(portable.utf8),
+
+              try readFolderRenameFile(
+                  stagedMetadata
+              ) == metadata,
+
+              try portableCustomTemplateConfiguration(
+
+                in: portable,
+
+                source: staged
+
+              ) == portable else {
+
+            throw templateFailure(
+                "The staged template could not be verified."
+            )
+        }
+
+        guard try publicationIdentity(source) ==
+                sourceIdentity,
+
+              try readFolderRenameFile(sourceConfig) ==
+                originalConfiguration else {
+
+            throw templateFailure(
+                "The original VM changed during template creation."
+            )
+        }
+
+        // Publish exclusively. Never replace an
+        // existing custom template directory.
+
+        try exclusiveRename(
+
+            from: staged,
+
+            to: destination
+        )
+
+        NSLog(
+
+            "MacBox: Saved custom VM template %@.",
+
+            template.name
+        )
+
+        return template
+    }
+}
+
 // MARK: - VM duplication transactions
 
 extension VMStorageRelocationPlan {
@@ -2706,6 +3498,13 @@ extension VMStorageRelocationPlan {
         case full
         case configurationOnly
     }
+
+    struct CustomTemplateCreation {
+
+    let root: URL
+    let id: UUID
+    let vm: VM
+}
 
     enum DuplicationCheckpoint {
 
@@ -2717,6 +3516,11 @@ extension VMStorageRelocationPlan {
     private struct DuplicationJournal: Codable {
 
         let format: Int
+
+        // Optional for compatibility with existing
+        // duplication recovery journals.
+
+        let templateCreation: Bool?
 
         let library: String
 
@@ -2735,6 +3539,268 @@ extension VMStorageRelocationPlan {
         let updatedRegistry: Data
 
         let updatedConfiguration: Data
+    }
+
+    private static func validateTemplateVMDestination(
+        library: URL,
+        destination: URL,
+        managementLab: Bool
+    ) throws {
+
+        try requireDirectory(library)
+
+        let parent = managementLab
+
+            ? library.appendingPathComponent(
+                "VM-Management-Lab",
+                isDirectory: true
+            )
+
+            : library
+
+        try requireDirectory(parent)
+
+        guard destination.deletingLastPathComponent().path ==
+                parent.path else {
+
+            throw templateFailure(
+                "The new VM must be inside the configured VM library."
+            )
+        }
+
+        let prefix = "VM-"
+
+        let filename = destination.lastPathComponent
+
+        guard filename.hasPrefix(prefix),
+
+            let id = UUID(
+                uuidString: String(
+                    filename.dropFirst(prefix.count)
+                )
+            ),
+
+            filename == prefix + id.uuidString else {
+
+            throw templateFailure(
+                "Invalid custom template VM destination."
+            )
+        }
+    }
+
+    private static func templateCreationCandidate(
+        vms: [VM],
+        newVM: VM,
+        destination: URL
+    ) throws -> [VM] {
+
+        guard let name = newVM.name,
+
+            !name.isEmpty,
+
+            name.count <= 32,
+
+            name == name.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ),
+
+            !name.unicodeScalars.contains(where: {
+
+                CharacterSet.controlCharacters
+                    .contains($0)
+
+            }),
+
+            newVM.path == nil else {
+
+            throw templateFailure(
+                "Enter a valid name for the new virtual machine."
+            )
+        }
+
+        guard !vms.contains(where: {
+
+            ($0.name ?? "")
+                .precomposedStringWithCanonicalMapping
+
+                .caseInsensitiveCompare(
+
+                    name.precomposedStringWithCanonicalMapping
+
+                ) == .orderedSame
+
+        }) else {
+
+            throw templateFailure(
+                "A virtual machine with this name already exists."
+            )
+        }
+
+        for existing in vms {
+
+            guard let path = existing.path,
+
+                path.hasPrefix("/") else {
+
+                throw templateFailure(
+                    "The existing VM registry contains an invalid path."
+                )
+            }
+
+            let registered = URL(
+                fileURLWithPath: path,
+                isDirectory: true
+            ).standardizedFileURL
+
+            guard !contains(registered, destination),
+
+                !contains(destination, registered) else {
+
+                throw templateFailure(
+                    "The new VM destination overlaps a registered virtual machine."
+                )
+            }
+        }
+
+        var created = newVM
+
+        created.path = destination.path
+
+        var candidate = vms
+
+        candidate.append(created)
+
+        return candidate
+    }
+
+    // Resolve portable template shader references
+    // into absolute paths belonging to the new VM.
+
+    private static func prepareVMFromCustomTemplate(
+        in configuration: String,
+        source: URL,
+        destination: URL
+    ) throws -> String {
+
+        let portable =
+            try portableCustomTemplateConfiguration(
+                in: configuration,
+                source: source
+            )
+
+        guard portable == configuration else {
+
+            throw templateFailure(
+                "The stored template configuration is no longer valid."
+            )
+        }
+
+        let shaderKeys = try NSRegularExpression(
+            pattern: #"^(?:video_gl_shader|shader[0-9]+)$"#
+        )
+
+        let shaderRoot = destination
+            .appendingPathComponent(
+                "shaders",
+                isDirectory: true
+            )
+
+        var result: [String] = []
+
+        for line in portable.components(
+            separatedBy: "\n"
+        ) {
+
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            guard !trimmed.hasPrefix("#"),
+
+                !trimmed.hasPrefix(";"),
+
+                let equals = trimmed.firstIndex(
+                    of: "="
+                ) else {
+
+                result.append(line)
+
+                continue
+            }
+
+            let key = String(
+                trimmed[..<equals]
+            ).trimmingCharacters(
+                in: .whitespaces
+            ).lowercased()
+
+            guard shaderKeys.firstMatch(
+
+                in: key,
+
+                range: NSRange(
+                    location: 0,
+                    length: (key as NSString).length
+                )
+
+            ) != nil else {
+
+                result.append(line)
+
+                continue
+            }
+
+            let value = String(
+
+                trimmed[
+                    trimmed.index(after: equals)...
+                ]
+
+            ).trimmingCharacters(
+                in: .whitespaces
+            )
+
+            guard !value.isEmpty else {
+
+                result.append(line)
+
+                continue
+            }
+
+            guard value.hasPrefix("shaders/"),
+
+                !value.split(separator: "/").contains("..") else {
+
+                throw templateFailure(
+                    "Invalid portable shader reference: \(value)"
+                )
+            }
+
+            let target = destination
+                .appendingPathComponent(value)
+                .standardizedFileURL
+
+            guard target.path.hasPrefix(
+                    shaderRoot.path + "/"
+                ),
+
+                target.pathExtension.lowercased() == "glsl",
+
+                target.path.utf8.count <= 500 else {
+
+                throw templateFailure(
+                    "Invalid shader destination: \(target.path)"
+                )
+            }
+
+            result.append(
+                "\(key) = \(target.path)"
+            )
+        }
+
+        return result.joined(
+            separator: "\n"
+        )
     }
 
     private static func duplicateCandidate(
@@ -3100,12 +4166,13 @@ extension VMStorageRelocationPlan {
     static func duplicateVMDirectory(
         library: URL,
         vms: [VM],
-        row: Int,
+        row: Int?,
         newName: String,
         destination: URL,
         recordURL: URL,
         managementLab: Bool = false,
         mode: DuplicationMode = .full,
+        templateCreation: CustomTemplateCreation? = nil,
         checkpoint: ((DuplicationCheckpoint) throws -> Void)? = nil
     ) throws -> [VM] {
 
@@ -3129,38 +4196,117 @@ extension VMStorageRelocationPlan {
             )
         }
 
-        guard vms.indices.contains(row),
+        let source: URL
+        let candidate: [VM]
 
-              let registeredPath = vms[row].path,
+        if let creation = templateCreation {
 
-              registeredPath.hasPrefix("/") else {
+            guard row == nil,
 
-            throw duplicationFailure(
-                "The selected virtual machine is unavailable."
+                mode == .configurationOnly,
+
+                creation.vm.name == newName else {
+
+                throw templateFailure(
+                    "Invalid custom template creation request."
+                )
+            }
+
+            let templateRoot =
+                creation.root.standardizedFileURL
+
+            _ = try loadCustomVMTemplate(
+
+                root: templateRoot,
+
+                id: creation.id
+            )
+
+            source = customVMTemplateDirectory(
+
+                root: templateRoot,
+
+                id: creation.id
+
+            ).standardizedFileURL
+
+            guard !contains(library, source),
+
+                !contains(source, library) else {
+
+                throw templateFailure(
+                    "The stored template must be independent of the active VM library."
+                )
+            }
+
+            try validateTemplateVMDestination(
+
+                library: library,
+
+                destination: destination,
+
+                managementLab: managementLab
+            )
+
+            candidate = try templateCreationCandidate(
+
+                vms: vms,
+
+                newVM: creation.vm,
+
+                destination: destination
+            )
+
+        } else {
+
+            guard let row = row,
+
+                vms.indices.contains(row),
+
+                let registeredPath = vms[row].path,
+
+                registeredPath.hasPrefix("/") else {
+
+                throw duplicationFailure(
+                    "The selected virtual machine is unavailable."
+                )
+            }
+
+            source = URL(
+
+                fileURLWithPath: registeredPath,
+
+                isDirectory: true
+
+            ).standardizedFileURL
+
+            try validateFolderRenamePaths(
+
+                library: library,
+
+                source: source,
+
+                destination: destination,
+
+                managementLab: managementLab
+            )
+
+            candidate = try duplicateCandidate(
+
+                vms: vms,
+
+                row: row,
+
+                newName: newName,
+
+                source: source,
+
+                destination: destination
             )
         }
 
-        let source = URL(
-
-            fileURLWithPath: registeredPath,
-
-            isDirectory: true
-
-        ).standardizedFileURL
-
-        try validateFolderRenamePaths(
-
-            library: library,
-
-            source: source,
-
-            destination: destination,
-
-            managementLab: managementLab
-        )
-
         let parent =
-            source.deletingLastPathComponent()
+            destination.deletingLastPathComponent()
 
         let existingNames = try fm.contentsOfDirectory(
             atPath: parent.path
@@ -3184,19 +4330,6 @@ extension VMStorageRelocationPlan {
                 "The duplicate destination already exists."
             )
         }
-
-        let candidate = try duplicateCandidate(
-
-            vms: vms,
-
-            row: row,
-
-            newName: newName,
-
-            source: source,
-
-            destination: destination
-        )
 
         let registryURL = library
             .appendingPathComponent("Config")
@@ -3248,12 +4381,10 @@ extension VMStorageRelocationPlan {
 
         let prepared: String
 
-        switch mode {
-
-        case .full:
+        if templateCreation != nil {
 
             prepared =
-                try prepareDuplicateConfiguration(
+                try prepareVMFromCustomTemplate(
 
                     in: configuration,
 
@@ -3262,17 +4393,34 @@ extension VMStorageRelocationPlan {
                     destination: destination
                 )
 
-        case .configurationOnly:
+        } else {
 
-            prepared =
-                try prepareConfigurationOnlyDuplicate(
+            switch mode {
 
-                    in: configuration,
+            case .full:
 
-                    source: source,
+                prepared =
+                    try prepareDuplicateConfiguration(
 
-                    destination: destination
-                )
+                        in: configuration,
+
+                        source: source,
+
+                        destination: destination
+                    )
+
+            case .configurationOnly:
+
+                prepared =
+                    try prepareConfigurationOnlyDuplicate(
+
+                        in: configuration,
+
+                        source: source,
+
+                        destination: destination
+                    )
+            }
         }
 
         let updatedConfiguration =
@@ -3441,6 +4589,8 @@ extension VMStorageRelocationPlan {
         let journal = DuplicationJournal(
 
             format: 1,
+
+            templateCreation: templateCreation != nil,
 
             library: library.path,
 
@@ -3642,16 +4792,42 @@ extension VMStorageRelocationPlan {
             )
         }
 
-        try validateFolderRenamePaths(
+        let isTemplateCreation =
+            journal.templateCreation == true
 
-            library: library,
+        if isTemplateCreation {
 
-            source: source,
+            guard !contains(library, source),
 
-            destination: destination,
+                !contains(source, library) else {
 
-            managementLab: managementLab
-        )
+                throw templateFailure(
+                    "Invalid template creation recovery source."
+                )
+            }
+
+            try validateTemplateVMDestination(
+
+                library: library,
+
+                destination: destination,
+
+                managementLab: managementLab
+            )
+
+        } else {
+
+            try validateFolderRenamePaths(
+
+                library: library,
+
+                source: source,
+
+                destination: destination,
+
+                managementLab: managementLab
+            )
+        }
 
         let prefix = ".MacBox-Duplicate-"
 
@@ -3659,7 +4835,7 @@ extension VMStorageRelocationPlan {
             workspace.lastPathComponent
 
         guard workspace.deletingLastPathComponent().path ==
-                source.deletingLastPathComponent().path,
+                destination.deletingLastPathComponent().path,
 
               workspaceName.hasPrefix(prefix),
 
@@ -3698,17 +4874,11 @@ extension VMStorageRelocationPlan {
             from: journal.updatedRegistry
         )
 
-        guard let row = originalVMs.firstIndex(where: {
+        guard let duplicate = updatedVMs.last,
 
-                  $0.path == source.path
+            let duplicateName = duplicate.name,
 
-              }),
-
-              let duplicate = updatedVMs.last,
-
-              let duplicateName = duplicate.name,
-
-              updatedVMs.count ==
+            updatedVMs.count ==
                 originalVMs.count + 1 else {
 
             throw duplicationFailure(
@@ -3716,18 +4886,57 @@ extension VMStorageRelocationPlan {
             )
         }
 
-        let expectedVMs = try duplicateCandidate(
+        let expectedVMs: [VM]
 
-            vms: originalVMs,
+        if isTemplateCreation {
 
-            row: row,
+            guard duplicate.path == destination.path else {
 
-            newName: duplicateName,
+                throw templateFailure(
+                    "The recovered VM destination is invalid."
+                )
+            }
 
-            source: source,
+            var requestedVM = duplicate
 
-            destination: destination
-        )
+            requestedVM.path = nil
+
+            expectedVMs =
+                try templateCreationCandidate(
+
+                    vms: originalVMs,
+
+                    newVM: requestedVM,
+
+                    destination: destination
+                )
+
+        } else {
+
+            guard let row = originalVMs.firstIndex(where: {
+
+                $0.path == source.path
+
+            }) else {
+
+                throw duplicationFailure(
+                    "The original VM registration is missing."
+                )
+            }
+
+            expectedVMs = try duplicateCandidate(
+
+                vms: originalVMs,
+
+                row: row,
+
+                newName: duplicateName,
+
+                source: source,
+
+                destination: destination
+            )
+        }
 
         guard try encodeVMRegistry(expectedVMs) ==
                 journal.updatedRegistry else {
