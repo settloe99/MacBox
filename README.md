@@ -4,12 +4,17 @@ A community-maintained fork of [MacBox by Moonif](https://github.com/Moonif/MacB
 
 ## Features
 
-- Create and manage multiple virtual machines.
-- Create virtual machines from hardware-based templates.
-- Import existing 86Box virtual machines.
-- Manage 86Box application and ROM updates.
-- Check for MacBox application updates.
+- Create, import and manage multiple virtual machines.
+- Rename virtual machines and their underlying directories.
+- Create independently named full virtual machine duplicates.
+- Duplicate hardware configurations without copying virtual disks.
+- Create virtual machines from built-in hardware templates.
+- Save, reuse and manage custom virtual machine templates.
+- Manage 86Box application, ROM and Assets updates through Version Manager.
+- Check for and install authenticated MacBox application updates.
 - Select a custom 86Box version for individual virtual machines.
+- Safely relocate managed virtual machine storage.
+- Recover interrupted virtual machine storage operations.
 
 ## Download
 
@@ -17,12 +22,12 @@ Download MacBox from the [settloe99/MacBox releases page](https://github.com/set
 
 ### Compatibility
 
-The initial maintained release targets:
+- Universal application and self-update helper binaries for Intel (x86_64) and Apple Silicon (ARM64) Macs.
+- Minimum supported operating system: macOS 12 Monterey.
 
-- Apple Silicon Macs (ARM64).
-- macOS 12 Monterey or later.
+Development and functional acceptance testing are performed on Apple Silicon. Native Intel hardware and all supported macOS versions have not been independently tested.
 
-Intel Mac support and older macOS versions have not yet been verified for this release. They should not be assumed compatible.
+Versions of macOS earlier than Monterey are not supported.
 
 ### macOS security
 
@@ -49,6 +54,52 @@ The maintained updater uses an embedded public key to authenticate release manif
 MacBox was originally created by [Moonif](https://github.com/Moonif/MacBox). This fork preserves the original project's attribution and licence.
 
 See [LICENSE](LICENSE) for licence terms.
+
+## MacBox 0.6.8
+
+This release expands virtual machine management, making it easier to organise, duplicate and reuse virtual machine configurations.
+
+### Virtual Machine Management
+
+- Rename virtual machines through the context menu or details panel.
+- Safely rename physical VM directories independently of their display names.
+- Automatically rewrite supported internal media and shader references.
+- Create full virtual machine duplicates with user-defined names.
+- Preserve VM metadata and emulator preferences during duplication.
+- Create configuration-only duplicates without copying virtual disks, attached media or saved machine state.
+
+### Reusable Custom Templates
+
+- Save existing virtual machine hardware configurations as reusable templates.
+- Select custom templates alongside built-in templates when creating virtual machines.
+- Preserve required shader resources independently of the original virtual machine.
+- Automatically detach storage media and reset inherited machine identities.
+- Manage custom templates and move unwanted templates to the Trash.
+- Create multiple independent virtual machines from the same template.
+
+### Reliability and Safety
+
+- SHA-256 verification of copied virtual machine files and resources.
+- Exclusive directory publication with destination collision protection.
+- Atomic virtual machine registry updates.
+- Automatic recovery of interrupted folder renaming, duplication and custom template creation operations.
+- Protection against unsafe media dependencies and operations while virtual machines are running.
+- Independent emulator UUIDs and network MAC addresses for newly created copies.
+- Background copying and verification with an animated progress window.
+
+### Testing and Limitations
+
+VM renaming, directory renaming, full duplication, configuration-only duplication and custom template management have passed isolated Release-Test acceptance.
+
+Transaction rollback, simulated interruption recovery and genuine registry write failures have been tested.
+
+Full duplication rejects unsupported media dependencies, including differencing VHD images and external writable disks. Custom templates and configuration-only copies retain supported internal shader resources.
+
+Interrupted duplication operations may retain recovery copies in hidden staging directories, which can consume additional disk space.
+
+Both the production application and external self-update helper have been verified as universal binaries. Production release signatures and package integrity have also been verified.
+
+Native Intel execution, physical power-loss recovery and all possible guest hardware and media configurations have not been independently tested.
 
 ## MacBox 0.6.7
 
